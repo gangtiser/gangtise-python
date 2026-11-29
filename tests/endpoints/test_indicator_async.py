@@ -541,3 +541,147 @@ async def test_async_screener_refuses_a_year_last_param_date_before_any_request(
                     indicator_param={"F1": {"reportDate": "12-31-2025"}},
                 )
     assert not screen.called
+
+
+def _refusal(msg: str) -> httpx.Response:
+    return httpx.Response(200, json={"code": "100001", "status": False, "msg": msg})
+
+
+@pytest.mark.anyio
+async def test_async_cross_section_resends_with_date_for_indicators_needing_both_dates(tmp_path):
+    matrix = {
+        "indicatorList": [_ind("div_cash_yld", "股息率")],
+        "securityCodeList": ["600519.SH"],
+        "securityNameList": ["贵州茅台"],
+        "values": [[1.2]],
+    }
+    with respx.mock(base_url="https://api.test", assert_all_called=True) as router:
+        route = router.post(_CROSS).mock(
+            side_effect=[
+                _refusal("div_cash_yld: 必填参数 tradeDate 不能为空"),
+                _ede_response(matrix),
+            ]
+        )
+        async with AsyncGangtiseClient(_config=_cfg(tmp_path)) as client:
+            with pytest.warns(UserWarning, match="both required by div_cash_yld;"):
+                df = await AsyncIndicator(client).cross_section(
+                    date="2026-11-20",
+                    indicator="div_cash_yld",
+                    security="600519.SH",
+                    indicator_param={"div_cash_yld": {"reportDate": "2025-12-31"}},
+                )
+        second = json.loads(route.calls.last.request.read())["indicatorParamList"]
+    assert route.call_count == 2
+    assert second[0]["parameters"] == [
+        {"paramKey": "reportDate", "paramValue": "2025-12-31"},
+        {"paramKey": "tradeDate", "paramValue": "2026-11-20"},
+    ]
+    assert df.iloc[0]["股息率"] == 1.2
+
+
+@pytest.mark.anyio
+async def test_async_screener_resends_by_variable(tmp_path):
+    matrix = {
+        "indicatorList": [_ind("finc_pe", "PE", field="F1")],
+        "securityCodeList": ["600519.SH"],
+        "securityNameList": ["贵州茅台"],
+        "values": [[23.0]],
+    }
+    msg = "F1 (指标代码 finc_pe): 必填参数 tradeDate 不能为空"
+    with respx.mock(base_url="https://api.test", assert_all_called=True) as router:
+        route = router.post(_SCREENER).mock(side_effect=[_refusal(msg), _ede_response(matrix)])
+        async with AsyncGangtiseClient(_config=_cfg(tmp_path)) as client:
+            with pytest.warns(UserWarning, match="both required by F1;"):
+                await AsyncIndicator(client).screener(
+                    date="2026-11-20",
+                    expression="F1 > 0",
+                    indicator={"F1": "finc_pe"},
+                    security="600519.SH",
+                    indicator_param={"F1": {"reportDate": "2025-12-31"}},
+                )
+        second = json.loads(route.calls.last.request.read())["indicatorList"]
+    assert second[0]["parameters"][-1] == {"paramKey": "tradeDate", "paramValue": "2026-11-20"}
+
+
+@pytest.mark.anyio
+async def test_async_cross_section_opt_out_is_not_resent(tmp_path):
+    with respx.mock(base_url="https://api.test", assert_all_called=True) as router:
+        route = router.post(_CROSS).mock(
+            return_value=_refusal("div_cash_yld: 必填参数 tradeDate 不能为空")
+        )
+        async with AsyncGangtiseClient(_config=_cfg(tmp_path)) as client:
+            with pytest.raises(ApiError):
+                await AsyncIndicator(client).cross_section(
+                    date="2026-11-20",
+                    indicator="div_cash_yld",
+                    security="600519.SH",
+                    indicator_param={
+                        "div_cash_yld": {"reportDate": "2025-12-31", "tradeDate": None}
+                    },
+                )
+    assert route.call_count == 1
+
+
+@pytest.mark.anyio
+async def test_async_screener_resend_keeps_the_bindings_first_sent(tmp_path):
+    """The caller's mapping may change while the first request is out (another task
+    reusing it): the resend still asks for what was first sent."""
+    bindings = {"F1": "div_cash_yld"}
+    matrix = {
+        "indicatorList": [_ind("div_cash_yld", "股息率", field="F1")],
+        "securityCodeList": ["600519.SH"],
+        "securityNameList": ["贵州茅台"],
+        "values": [[1.2]],
+    }
+
+    def first(request: httpx.Request) -> httpx.Response:
+        bindings["F1"] = "finc_pe"
+        return _refusal("F1 (指标代码 div_cash_yld): 必填参数 tradeDate 不能为空")
+
+    with respx.mock(base_url="https://api.test", assert_all_called=True) as router:
+        route = router.post(_SCREENER).mock(side_effect=[first, _ede_response(matrix)])
+        async with AsyncGangtiseClient(_config=_cfg(tmp_path)) as client:
+            with pytest.warns(UserWarning, match="both required by F1;"):
+                await AsyncIndicator(client).screener(
+                    date="2026-11-20",
+                    expression="F1 > 0",
+                    indicator=bindings,
+                    security="600519.SH",
+                    indicator_param={"F1": {"reportDate": "2025-12-31"}},
+                )
+        second = json.loads(route.calls.last.request.read())["indicatorList"]
+    assert second[0]["indicatorCode"] == "div_cash_yld"
+
+
+@pytest.mark.anyio
+async def test_async_screener_resends_on_a_refusal_in_the_inner_envelope(tmp_path):
+    inner = httpx.Response(
+        200,
+        json={
+            "code": "000000",
+            "status": True,
+            "data": {
+                "code": "100001",
+                "status": False,
+                "msg": "F1 (指标代码 finc_pe): 必填参数 tradeDate 不能为空",
+            },
+        },
+    )
+    matrix = {
+        "indicatorList": [_ind("finc_pe", "PE", field="F1")],
+        "securityCodeList": ["600519.SH"],
+        "securityNameList": ["贵州茅台"],
+        "values": [[23.0]],
+    }
+    with respx.mock(base_url="https://api.test", assert_all_called=True) as router:
+        route = router.post(_SCREENER).mock(side_effect=[inner, _ede_response(matrix)])
+        async with AsyncGangtiseClient(_config=_cfg(tmp_path)) as client:
+            with pytest.warns(UserWarning, match="both required by F1;"):
+                await AsyncIndicator(client).screener(
+                    date="2026-11-20",
+                    expression="F1 > 0",
+                    indicator={"F1": "finc_pe"},
+                    security="600519.SH",
+                    indicator_param={"F1": {"reportDate": "2025-12-31"}},
+                )
+    assert route.call_count == 2

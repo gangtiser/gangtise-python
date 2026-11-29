@@ -8,6 +8,7 @@ import threading
 import time
 import warnings
 from dataclasses import asdict, dataclass
+from inspect import signature
 from pathlib import Path
 from typing import Any
 
@@ -53,6 +54,13 @@ from gangtise_openapi._transport_async import (
 )
 
 logger = get_logger()
+
+# anyio 4.0 calls it ``cancellable``; 4.1 renamed it and deprecates the old name.
+_ABANDON_ON_CANCEL: dict[str, Any] = (
+    {"abandon_on_cancel": True}
+    if "abandon_on_cancel" in signature(to_thread.run_sync).parameters
+    else {"cancellable": True}
+)
 
 
 @dataclass
@@ -681,6 +689,72 @@ class GangtiseClient:
             )
         return _flag_failed_items(endpoint, self._request_once(endpoint, body or {}, query))
 
+    def _call_once(self, endpoint_key: str, body: dict[str, Any], *, seconds: float) -> Any:
+        """A plain JSON request sent once, for a best-effort follow-up that must not hold
+        the caller up (TS v0.54.0 ``once``): no retry of any kind (a 429 or a connection
+        that failed included), no login — the token at hand, or an error — and no new token
+        on an auth failure. ``seconds`` bounds the wait as a whole: sync httpx has no
+        whole-request deadline (its timeouts are per phase, so headers and body could each
+        take ``seconds``), so the request runs on a daemon thread and the caller waits at most
+        that long; one still out then ends on its own timeouts (``deadline_s``), its answer
+        unread, or with the process. A timeout raises ``TimeoutError``."""
+        endpoint = lookup(endpoint_key)
+        until = time.monotonic() + seconds
+
+        def send() -> Any:
+            token = self._token_at_hand()
+            # The caller may have given up while the token was read: then nothing is sent.
+            left = until - time.monotonic()
+            if left <= 0:
+                raise TimeoutError(f"{endpoint_key} sent once: no time left after the token")
+            return request_json(
+                self._http_client(),
+                endpoint,
+                body=body,
+                token=token,
+                max_retries=0,
+                proxied=self._config.proxy is not None,
+                deadline_s=left,
+            )
+
+        # A daemon thread, not an executor: the interpreter joins executor threads at exit, so
+        # a short script would wait out a follow-up it has already given up on.
+        outcome: list[tuple[bool, Any]] = []
+        done = threading.Event()
+
+        def run() -> None:
+            try:
+                outcome.append((True, send()))
+            except BaseException as error:
+                outcome.append((False, error))
+            finally:
+                done.set()
+
+        threading.Thread(target=run, name="gangtise-once", daemon=True).start()
+        if not done.wait(seconds):
+            raise TimeoutError(f"{endpoint_key} sent once: no answer within {seconds:.3f}s")
+        ok, value = outcome[0]
+        if not ok:
+            raise value
+        return value
+
+    def _token_at_hand(self) -> str:
+        """The token in use while it has not expired (the refresh margin aside), from
+        memory or the shared cache file; never a login. An injected GANGTISE_TOKEN has no
+        expiry here and is sent as it is, for the server to judge."""
+        if self._config.token and not self._env_token_rejected:
+            return self._config.token
+        fingerprint = self._fingerprint()
+        memo = self._memo_cache
+        if is_cache_valid(memo, 0, expected_fingerprint=fingerprint):
+            assert memo is not None
+            return memo.access_token
+        disk = read_token_cache(self._config.token_cache_path)
+        if is_cache_valid(disk, 0, expected_fingerprint=fingerprint):
+            assert disk is not None
+            return disk.access_token
+        raise ApiError("No unexpired token at hand for a request sent once")
+
     def _record_list_titles(
         self,
         *,
@@ -1175,6 +1249,41 @@ class AsyncGangtiseClient:
                 allow_costly=confirm,
             )
         return _flag_failed_items(endpoint, await self._request_once(endpoint, body or {}, query))
+
+    async def _call_once(self, endpoint_key: str, body: dict[str, Any], *, seconds: float) -> Any:
+        """Async mirror of ``GangtiseClient._call_once``: one deadline over reading the
+        token and the request together."""
+        until = time.monotonic() + seconds
+        with anyio.fail_after(seconds):
+            token = await self._token_at_hand()
+            return await request_json_async(
+                self._http_client(),
+                lookup(endpoint_key),
+                body=body,
+                token=token,
+                max_retries=0,
+                proxied=self._config.proxy is not None,
+                deadline_s=max(until - time.monotonic(), 0.001),
+            )
+
+    async def _token_at_hand(self) -> str:
+        """Async mirror of ``GangtiseClient._token_at_hand``."""
+        if self._config.token and not self._env_token_rejected:
+            return self._config.token
+        fingerprint = self._fingerprint()
+        memo = self._memo_cache
+        if is_cache_valid(memo, 0, expected_fingerprint=fingerprint):
+            assert memo is not None
+            return memo.access_token
+        # Abandoned on cancel: the read sits under _call_once's deadline, which must not wait
+        # for a slow disk.
+        disk = await to_thread.run_sync(
+            read_token_cache, self._config.token_cache_path, **_ABANDON_ON_CANCEL
+        )
+        if is_cache_valid(disk, 0, expected_fingerprint=fingerprint):
+            assert disk is not None
+            return disk.access_token
+        raise ApiError("No unexpired token at hand for a request sent once")
 
     async def _request_once(
         self,

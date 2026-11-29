@@ -12,7 +12,7 @@ from gangtise_openapi import gangtise
 
 
 def main():
-    # 示例 1 · 最简调用: 仅传必填证券代码, 返回全部历史报告期（不按报告期排序）
+    # 示例 1 · 最简调用: 仅传必填证券代码, 返回全部历史报告期（按 endDate 升序）
     show_result(
         gangtise.fundamental.income_statement(security_code="000001.SZ"),  # 单个证券代码
         __file__,

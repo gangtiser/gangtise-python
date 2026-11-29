@@ -184,9 +184,11 @@ _MESSAGE_HINTS: list[
         frozenset({"100001", "100003"}),
         (_missing("reportDate"),),
         (),
-        "msg 点名的那个指标要的是 reportDate（报告期），不是 date 下发的 tradeDate："
+        "msg 点名的那个指标要的是 reportDate（报告期），不是 tradeDate："
         '给它补 indicator_param={"<指标code>": {"reportDate": "YYYY-MM-DD"}}'
-        '（条件选股按变量写，如 {"F1": {"reportDate": ...}}），date 仍要保留。' + _MULTI_NOTE,
+        '（条件选股按变量写，如 {"F1": {"reportDate": ...}}）。cross_section / screener 的 date '
+        "仍要保留；少数指标两个日期都要（如 div_cash_yld），在这两个方法里补上 reportDate 后，SDK 会把"
+        " date 作为它们的 tradeDate 补上重发。" + _MULTI_NOTE,
     ),
     # 拼接句：拒收 reportDate **且**缺 tradeDate ⇒ 这是个交易日指标，删掉多传的
     # reportDate 即可——删掉后 SDK 会自动把 date 作为 tradeDate 注入，那半句一并消失。
@@ -232,15 +234,18 @@ _MESSAGE_HINTS: list[
         "② 改用 gangtise.indicator.time_series()，它不下发单日期参数。" + _MULTI_NOTE,
     ),
     # 半句：没有任何键被拒，只是缺 tradeDate。SDK 见到已声明的 reportDate 就不再注入
-    # tradeDate，所以这是「两个日期都必填」那类指标（如 div_cash_yld）的形态。
+    # tradeDate，所以这是「两个日期都必填」那类指标（如 div_cash_yld）的形态。cross_section /
+    # screener 收到这条且报错只说这一件事时会自动补上重发；补发成功的看不到这条报错。看到它的
+    # 可能没有补发（时序、显式抑制过、同一请求里还有别的问题），也可能补发了仍被拒，所以提示
+    # 只说服务端报了什么、怎么显式补，不断言 SDK 发没发过（TS v0.53.2）。
     (
         frozenset({"100001", "100003"}),
         (_missing("tradeDate"),),
         (re.compile(r"不支持参数\s*reportDate"),),
-        "msg 点名的那个指标还需要 tradeDate，而 SDK 这次没有注入它——因为你已经给该指标"
-        '传了 reportDate（或用 "tradeDate": None 显式抑制过）。'
-        '在 indicator_param 里该指标下再补一条 "tradeDate": "YYYY-MM-DD" 即可'
-        "（两个日期都必填的指标就是这个形态）。" + _MULTI_NOTE,
+        "服务端报 msg 点名的那个指标还需要 tradeDate（两个日期都必填的指标如 div_cash_yld 只给了 "
+        'reportDate 时就是这个形态）。在 indicator_param 里该指标下显式补一条 "tradeDate": '
+        '"YYYY-MM-DD"（条件选股按变量写，如 {"F1": {"reportDate": ..., "tradeDate": "YYYY-MM-DD"}}）；'
+        '用 "tradeDate": None 抑制过注入的，先去掉它。' + _MULTI_NOTE,
     ),
     # 字段名写错（三大报表等，msg 形如「fieldList 包含不支持的字段 [x]」）：docstring 不列
     # 字段名，按码给的「对照 docstring」无从查起（TS v0.53.0）。
@@ -266,6 +271,61 @@ def _message_hint(code: str | None, message: str) -> str | None:
         ):
             return hint
     return None
+
+
+# The codes the server answers a parameter complaint with: the one in use and its successor.
+PARAMETER_COMPLAINT_CODES = frozenset({"100001", "100003"})
+
+# The two layouts of a parameter complaint (TS v0.53.2 ``parameterComplaints``). The older
+# names the indicator in every clause: 「指标 X 不支持参数 K; 指标 X 缺少必填参数 K2」. The
+# current one names it once, ahead of its clauses: 「X: 不支持参数 K; 必填参数 K2 不能为空;
+# Y: …」, the screener as 「F1 (指标代码 X): …」. Keys are ASCII names: ``\w`` would also take
+# the Chinese that follows a key without a space.
+_KEY = r"([A-Za-z0-9_]+)"
+_OLDER_CLAUSE = re.compile(rf"指标\s+(\S+?)\s+(不支持参数|缺少必填参数)[:：]?\s*{_KEY}")
+_CLAUSE_HEAD = re.compile(r"^\s*([^\s:：]+)(?:\s*\(指标代码\s*[^)]*\))?\s*[:：]")
+_CLAUSE_BODY = re.compile(rf"不支持参数\s*{_KEY}|必填参数\s*{_KEY}\s*不能为空")
+# A clause that is one complaint and nothing more, in either layout.
+_PLAIN_OLDER = re.compile(
+    r"^\s*指标\s+\S+?\s+(?:不支持参数|缺少必填参数)[:：]?\s*[A-Za-z0-9_]+\s*[。.]?\s*$"
+)
+_PLAIN_CURRENT = re.compile(
+    r"^\s*(?:[^\s:：]+(?:\s*\(指标代码\s*[^)]*\))?\s*[:：])?\s*"
+    r"(?:不支持参数\s*[A-Za-z0-9_]+|必填参数\s*[A-Za-z0-9_]+\s*不能为空)\s*[。.]?\s*$"
+)
+
+
+def missing_trade_date_only(message: str, subjects: list[str]) -> list[str] | None:
+    """The indicators (screener: the variables) a refusal says need a ``tradeDate``, when
+    that is all it says: every clause is a missing ``tradeDate`` and nothing more, about one
+    of ``subjects``. None for anything else — another complaint, an unknown subject, a
+    clause that says more, a wording that does not parse — so the refusal stands."""
+    complaints: list[tuple[str, bool, str, bool]] = []  # subject, missing, key, plain
+    current: str | None = None
+    for clause in re.split(r"[;；]", message):
+        older = _OLDER_CLAUSE.search(clause)
+        if older:
+            subject, kind, key = older.groups()
+            complaints.append(
+                (subject, kind == "缺少必填参数", key, bool(_PLAIN_OLDER.match(clause)))
+            )
+            continue
+        head = _CLAUSE_HEAD.match(clause)
+        if head:
+            current = head.group(1)
+        body = _CLAUSE_BODY.search(clause)
+        if body and current:
+            key = body.group(1) or body.group(2)
+            plain = bool(_PLAIN_CURRENT.match(clause))
+            complaints.append((current, body.group(1) is None, key, plain))
+        elif clause.strip():
+            return None
+    if not complaints or any(
+        not plain or not missing or key != "tradeDate" or subject not in subjects
+        for subject, missing, key, plain in complaints
+    ):
+        return None
+    return list(dict.fromkeys(subject for subject, _, _, _ in complaints))
 
 
 # Context-specific override for the EDE data-fetch endpoints (cross-section /
@@ -322,9 +382,12 @@ _STANDARD_PROXY_VARIABLES = (
 _PROXY_UNREACHABLE_HINT = (
     "连不上 GANGTISE_PROXY 指向的代理：核对代理地址与端口，并确认本机能连到它。"
 )
+# One wording for both cases (TS v0.53.1 tells them apart by reading GANGTISE_PROXY when the
+# error is raised; the SDK's clients are long-lived and do not read the environment then).
 PROXY_AUTH_HINT = (
-    "GANGTISE_PROXY 指向的代理要求认证：把账号写进地址，如 "
-    "http://用户名:密码@代理主机:端口（特殊字符按 URL 编码）。"
+    "GANGTISE_PROXY 指向的代理要求认证（407）：地址里没写账号的，写成 "
+    "http://用户名:密码@代理主机:端口；已写了账号的，是代理拒绝了它——核对用户名与密码，"
+    "特殊字符按 URL 编码（如 @ 写成 %40、% 写成 %25）。"
 )
 # Said whenever the client goes direct: a value set after it was created is not read.
 _SET_PROXY_HINT = (
@@ -389,6 +452,32 @@ def failed_before_tunnel(error: BaseException) -> bool:
     return False
 
 
+def tunnel_retry_after(error: BaseException) -> str | None:
+    """The Retry-After a proxy sent with its refusal of the tunnel request (CONNECT), as
+    sent. httpcore keeps only the status in the ProxyError it raises, so the header is read
+    off the refused response in httpcore's own frame, as :func:`failed_before_tunnel` reads
+    that frame; None when absent or unreadable (then the usual backoff applies)."""
+    for seen in _mapped_from(error):
+        tb = seen.__traceback__
+        while tb is not None:
+            frame = tb.tb_frame
+            filename = frame.f_code.co_filename
+            if os.path.basename(filename) == "http_proxy.py" and "httpcore" in filename:
+                headers = getattr(frame.f_locals.get("connect_response"), "headers", None)
+                for name, value in headers if isinstance(headers, list) else ():
+                    if isinstance(name, bytes) and name.lower() == b"retry-after":
+                        return value.decode("latin-1") if isinstance(value, bytes) else None
+            tb = tb.tb_next
+    return None
+
+
+def tunnel_refusal_status(error: httpx.ProxyError) -> int | None:
+    """The status a proxy refused the tunnel request (CONNECT) with: httpcore words the
+    refusal as "<status> <reason>"."""
+    head = str(error).split(" ", 1)[0]
+    return int(head) if head.isascii() and head.isdigit() else None
+
+
 def connection_hint(error: BaseException, *, proxied: bool, file_step: bool = False) -> str | None:
     """What to check when a request could not be delivered at all (TS v0.53.0): the
     raw error names an address and nothing else. None for every other failure — a
@@ -407,8 +496,7 @@ def connection_hint(error: BaseException, *, proxied: bool, file_step: bool = Fa
         else "核对 GANGTISE_BASE_URL，或请网络管理员确认代理放行该地址"
     )
     if isinstance(error, httpx.ProxyError):
-        # httpcore words a refused tunnel as "<status> <reason>".
-        if str(error).split(" ", 1)[0] == "407":
+        if tunnel_refusal_status(error) == 407:
             return PROXY_AUTH_HINT
         return f"GANGTISE_PROXY 指向的代理没有接通到{target}的连接（{error}）：{ask_admin}。"
     if _tls_failure(error):

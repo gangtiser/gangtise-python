@@ -12,7 +12,7 @@ from gangtise_openapi import gangtise
 
 
 def main():
-    # 示例 1 · 最简调用: 仅传必填港股代码, 返回全部历史报告期（不按报告期排序）
+    # 示例 1 · 最简调用: 仅传必填港股代码, 返回全部历史报告期（按 endDate 升序）
     show_result(
         gangtise.fundamental.cash_flow_hk(security_code="00700.HK"),  # 单个港股代码
         __file__,
@@ -34,7 +34,7 @@ def main():
     show_result(
         gangtise.fundamental.cash_flow_hk(
             security_code="00700.HK",
-            period="latest",  # 最新一期; 可能多一行 period 为空的最近一季单季值
+            period="latest",  # 最新一期
             field=["netOpCashFlows"],  # 返回字段; 省略返回完整报表, 写错字段名报 100005
             raw=True,  # True=返回服务端原始 data, 不转 DataFrame
         ),

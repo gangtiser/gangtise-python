@@ -7,6 +7,7 @@ them changes the address the platform sees requests come from.
 
 from __future__ import annotations
 
+import base64
 import json
 import shutil
 import socket
@@ -32,9 +33,11 @@ from gangtise_openapi._errors import (
     DownloadError,
     connection_hint,
     failed_before_tunnel,
+    tunnel_retry_after,
 )
 from gangtise_openapi._facade import _Facade
 from gangtise_openapi._transport import (
+    _retry_delay,
     build_sync_client,
     is_retryable_error,
     is_transient_error,
@@ -83,6 +86,17 @@ def test_blank_proxy_is_unset(clean_env):
         "http://user:s3cret@proxy.test:99999",
         "http://user:s3cret@proxy.test\t:8080",
         "http://user:s3cret@proxy example.test:8080",
+        # Only the scheme, host and port: a PAC file's address is not a proxy.
+        "http://user:s3cret@proxy.test:8080/proxy.pac",
+        "http://user:s3cret@proxy.test:8080?x=1",
+        "http://user:s3cret@proxy.test:8080#f",
+        # Credentials that are not valid URL encoding.
+        "http://user:s3cret%@proxy.test:8080",
+        "http://user%zz:s3cret@proxy.test:8080",
+        "http://user:s3cret%ff@proxy.test:8080",
+        # Characters that turn into a delimiter under NFKC, which urlsplit refuses by
+        # quoting the whole authority: the check must not go through it.
+        "http://user:s3cret\uff0f%@proxy.test:8080",
     ],
 )
 def test_malformed_proxy_is_refused_without_echoing_it(clean_env, value):
@@ -92,6 +106,25 @@ def test_malformed_proxy_is_refused_without_echoing_it(clean_env, value):
     assert "s3cret" not in str(exc.value)
     assert "proxy.test" not in str(exc.value)
     assert exc.value.__cause__ is None and exc.value.__context__ is None
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "http://proxy.test:8080/",
+        "http://proxy.test:8080?",
+        "http://proxy.test:8080#",
+        "http://tok@proxy.test:8080",
+        "http://u:%E5%AF%86@p.test:1",
+        # Non-ASCII credentials that urlsplit would refuse (NFKC turns them into / # @).
+        "http://user:s3cret\uff0f@proxy.test:8080",
+        "http://user:p\uff03ss@proxy.test:8080",
+        "http://us\u2100er:s3cret@proxy.test:8080",
+    ],
+)
+def test_proxy_url_with_a_trailing_slash_or_a_user_name_alone_is_taken(clean_env, value):
+    clean_env.setenv("GANGTISE_PROXY", value)
+    assert load_config().proxy == value
 
 
 class _Answer(BaseHTTPRequestHandler):
@@ -246,11 +279,13 @@ def test_configure_tells_a_proxy_change_from_the_same_settings(clean_env):
 
 class _BadProxy:
     """A port that takes the tunnel request (CONNECT) and then: hangs up, answers with
-    something that is not HTTP (a SOCKS port), or never answers."""
+    something that is not HTTP (a SOCKS port), never answers, or refuses it with 503 /
+    403 / 407."""
 
     def __init__(self, mode: str) -> None:
         self.mode = mode
         self.connections = 0
+        self.requests: list[bytes] = []
         self._sock = socket.socket()
         self._sock.bind(("127.0.0.1", 0))
         self._sock.listen(8)
@@ -273,6 +308,15 @@ class _BadProxy:
             elif self.mode == "not-http":
                 conn.recv(1024)
                 conn.sendall(b"\x05\x00not http\r\n\r\n")
+                conn.close()
+            elif self.mode in ("busy", "forbidden", "auth"):
+                self.requests.append(conn.recv(4096))
+                status = {"busy": b"503 Busy", "forbidden": b"403 Forbidden", "auth": b"407 Auth"}
+                conn.sendall(
+                    b"HTTP/1.1 "
+                    + status[self.mode]
+                    + b"\r\nretry-after: 2\r\ncontent-length: 0\r\n\r\n"
+                )
                 conn.close()
             else:
                 self._open.append(conn)  # silent: held open, never answered
@@ -364,6 +408,59 @@ def test_no_replay_download_resends_when_the_tunnel_was_dropped(
         )
     assert bad_proxy.connections == 3
     assert "没有按 HTTP 代理应答" in str(exc.value)
+
+
+@pytest.mark.parametrize(
+    ("bad_proxy", "connections"),
+    [("busy", 3), ("forbidden", 1), ("auth", 1)],
+    indirect=["bad_proxy"],
+)
+def test_a_tunnel_refused_for_now_is_resent_under_any_policy(
+    clean_env, monkeypatch, bad_proxy, connections
+):
+    """A 429 / 5xx answer to the tunnel request means nothing went to the API: sent again
+    even where a request the server may have run is never resent. 403 / 407 are final."""
+    monkeypatch.setattr("gangtise_openapi._transport._retry_delay", lambda e, a: 0.0)
+    no_replay = EndpointDef(
+        key="x", method="POST", path="/p", kind="json", description="d", retry="no-replay"
+    )
+    with build_sync_client(_via(bad_proxy.url)) as http, pytest.raises(httpx.ProxyError):
+        request_json(http, no_replay, body={}, token="t", proxied=True)
+    assert bad_proxy.connections == connections
+
+
+@pytest.mark.parametrize("bad_proxy", ["busy"], indirect=True)
+def test_a_tunnel_refused_for_now_waits_as_long_as_the_proxy_says(clean_env, bad_proxy):
+    """httpcore keeps only the status; the Retry-After is read off the refused answer."""
+    with build_sync_client(_via(bad_proxy.url)) as http, pytest.raises(httpx.ProxyError) as exc:
+        request_json(http, ENDPOINT, body={}, token="t", proxied=True, max_retries=0)
+    assert tunnel_retry_after(exc.value) == "2"
+    assert _retry_delay(exc.value, 0) == 2.0
+    assert tunnel_retry_after(httpx.ProxyError("503 Busy")) is None
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("bad_proxy", ["busy"], indirect=True)
+async def test_async_a_tunnel_refused_for_now_waits_as_long_as_the_proxy_says(clean_env, bad_proxy):
+    async with build_async_client(_via(bad_proxy.url)) as http:
+        with pytest.raises(httpx.ProxyError) as exc:
+            await request_json_async(
+                http, ENDPOINT, body={}, token="t", proxied=True, max_retries=0
+            )
+    assert _retry_delay(exc.value, 0) == 2.0
+
+
+@pytest.mark.parametrize("bad_proxy", ["auth"], indirect=True)
+@pytest.mark.parametrize(("userinfo", "credentials"), [("tok@", b"tok:"), (":pw@", b":pw")])
+def test_a_user_name_or_password_alone_is_sent_to_the_proxy(
+    clean_env, bad_proxy, userinfo, credentials
+):
+    """A proxy that takes a token as its user name (or as the password alone) gets it too."""
+    proxy = bad_proxy.url.replace("http://", f"http://{userinfo}")
+    with build_sync_client(_via(proxy)) as http, pytest.raises(httpx.ProxyError):
+        request_json(http, ENDPOINT, body={}, token="t", proxied=True)
+    expected = b"proxy-authorization: basic " + base64.b64encode(credentials).lower()
+    assert expected in bad_proxy.requests[0].lower()
 
 
 @pytest.mark.parametrize("bad_proxy", ["silent"], indirect=True)

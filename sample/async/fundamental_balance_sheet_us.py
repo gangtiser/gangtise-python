@@ -14,7 +14,7 @@ from gangtise_openapi import gangtise
 
 
 async def main():
-    # 示例 1 · 最简调用: 美股代码 + 单个财年（美股一次只取一个财年; 不带条件时每种报告期只回某一年, 并发 UserWarning）
+    # 示例 1 · 最简调用: 美股代码 + 单个财年（财年按公司财年计）
     show_result(
         await gangtise.async_.fundamental.balance_sheet_us(
             security_code="AAPL.O",  # 单个美股代码
@@ -23,11 +23,11 @@ async def main():
         __file__,
     )
 
-    # 示例 2 · 单个财年 + 报告期过滤
+    # 示例 2 · 多个财年 + 报告期过滤
     show_result(
         await gangtise.async_.fundamental.balance_sheet_us(
             security_code="TSLA.O",  # 单个美股代码, 如 AAPL.O/TSLA.O
-            fiscal_year=2025,  # 财年; 多年按年逐个查（跨财年时每种报告期只回一年, 发 UserWarning）
+            fiscal_year=[2024, 2025],  # 财年, 支持单值或列表; 跨财年时逐年返回
             period=["h1", "annual"],  # 美股报告期: q1/h1/q3/nsd/annual/latest, 支持单值或列表
         ),
         __file__,
@@ -44,7 +44,7 @@ async def main():
         __file__,
     )
     # 其余可选参数:
-    #   start_date / end_date=<YYYY-MM-DD>   日期区间, 与 fiscal_year 都给时按日期取; 区间别覆盖同一报告期的两个期末
+    #   start_date / end_date=<YYYY-MM-DD>   日期区间, 与 fiscal_year 都给时按日期取; 跨财年时逐年返回
     #   report_type=<报告类型>   报表类型: consolidated 合并(默认) / consolidatedRestated 合并(调整) / standalone 母公司 / standaloneRestated 母公司(调整); 支持单值或列表
 
 

@@ -1110,10 +1110,10 @@ export GANGTISE_SECRET_KEY=sk_xxx
 | 参数 | 类型 | 必填 | 默认值 | 示例 | 说明 |
 | --- | --- | --- | --- | --- | --- |
 | `security_code` | `str` | 是 | - | `"000001.SZ"` | 单个证券代码，例如 000001.SZ、600519.SH、00700.HK。 |
-| `start_date` | `str \| None` | 否 | `None` | `"2026-05-01"` | 开始日期，格式通常为 YYYY-MM-DD；单传返回区间内各期，与 `fiscal_year` 都给时按日期取。 |
+| `start_date` | `str \| None` | 否 | `None` | `"2026-05-01"` | 开始日期，格式通常为 YYYY-MM-DD；单传返回区间内各期，与 `fiscal_year` 都给时按日期取。🔴 早于账号可查下界的报告期不返回、不报错（整段在界外才报 110003），按返回行的 `endDate` 核对；起始日早于下界时 SDK 用同一接口补查确认后发 UserWarning（带日期的查询通常多一个免费请求）。 |
 | `end_date` | `str \| None` | 否 | `None` | `"2026-05-28"` | 结束日期，格式通常为 YYYY-MM-DD。 |
-| `fiscal_year` | `Any` | 否 | `None` | `2025` | 财年过滤，支持单值或列表；单传返回该年各期，与日期都给时按日期取。 |
-| `period` | `Any` | 否 | `None` | `"annual"` | 报告期：q1/interim/q3/annual/latest，支持单值或列表；年份放 `fiscal_year`（`"2025annual"` 这种写法服务端报 100005）。🔴 与 `fiscal_year`、日期都不传时返回全部历史报告期，只要最新一期就传 `"latest"`；`latest` 不受年份 / 日期约束，与其他取值同传时另加上最新一期。多期结果不按报告期排序，按 `endDate` 排好再用。 |
+| `fiscal_year` | `Any` | 否 | `None` | `2025` | 财年过滤，支持单值或列表；单传返回该年各期，与日期都给时按日期取。🔴 早于账号可查下界的年份不返回、不报错（全部在界外才报 110003；带 `latest` 时只返回最新一期、不报错），按返回行的 `fiscalYear` 核对；较早的年份没返回且早于下界时 SDK 补查确认后发 UserWarning。 |
+| `period` | `Any` | 否 | `None` | `"annual"` | 报告期：q1/interim/q3/annual/latest，支持单值或列表；年份放 `fiscal_year`（`"2025annual"` 这种写法服务端报 100005）。🔴 与 `fiscal_year`、日期都不传时返回全部历史报告期，只要最新一期就传 `"latest"`；`latest` 不受年份 / 日期约束，与其他取值同传时另加上最新一期（返回了范围外的报告期时发 UserWarning）。多期结果按 `endDate` 升序返回。 |
 | `report_type` | `Any` | 否 | `None` | `None` | 报表类型：`consolidated` 合并（默认）/ `consolidatedRestated` 合并（调整）/ `standalone` 母公司 / `standaloneRestated` 母公司（调整）；支持单值或列表。⚠️ 返回的是最新版本数值：重述过的报告期在 `consolidated` 下也是重述后数值，`announcementDate` 是该数值所属公告的日期，`earliestAnncDate` 是该期首次公告日。做时点回测别把这些数值按 `earliestAnncDate` 回填（会用到当时还没公布的重述值）；数值从 `announcementDate` 起可得，首次披露的原始数不在返回里。 |
 | `field` | `Any` | 否 | `None` | `None` | 返回字段名或字段名列表；None 表示返回完整报表。写了不存在的字段名整条报 100005 并点名，不确定字段名就别传。 |
 | `raw` | `bool` | 否 | `False` | `False` | 返回原始 API data；False 时尽量转换为 pandas.DataFrame。 |
@@ -1128,9 +1128,9 @@ export GANGTISE_SECRET_KEY=sk_xxx
 | 参数 | 类型 | 必填 | 默认值 | 示例 | 说明 |
 | --- | --- | --- | --- | --- | --- |
 | `security_code` | `str` | 是 | - | `"000001.SZ"` | 单个证券代码，例如 000001.SZ、600519.SH、00700.HK。 |
-| `start_date` | `str \| None` | 否 | `None` | `"2026-05-01"` | 开始日期，格式通常为 YYYY-MM-DD；单传返回区间内各期，与 `fiscal_year` 都给时按日期取。 |
+| `start_date` | `str \| None` | 否 | `None` | `"2026-05-01"` | 开始日期，格式通常为 YYYY-MM-DD；单传返回区间内各期，与 `fiscal_year` 都给时按日期取。🔴 早于账号可查下界的报告期不返回、不报错（整段在界外才报 110003），按返回行的 `endDate` 核对；起始日早于下界时 SDK 用同一接口补查确认后发 UserWarning（带日期的查询通常多一个免费请求）。 |
 | `end_date` | `str \| None` | 否 | `None` | `"2026-05-28"` | 结束日期，格式通常为 YYYY-MM-DD。 |
-| `fiscal_year` | `Any` | 否 | `None` | `2025` | 财年过滤，支持单值或列表；单传返回该年各期，与日期都给时按日期取。 |
+| `fiscal_year` | `Any` | 否 | `None` | `2025` | 财年过滤，支持单值或列表；单传返回该年各期，与日期都给时按日期取。🔴 早于账号可查下界的年份不返回、不报错（全部在界外才报 110003；带 `latest` 时只返回最新一期、不报错），按返回行的 `fiscalYear` 核对；较早的年份没返回且早于下界时 SDK 补查确认后发 UserWarning。 |
 | `period` | `Any` | 否 | `None` | `"q1"` | 单季报告期：q1/interim/q3/annual/latest，支持单值或列表；`interim`、`annual` 分别是截至 6/30、12/31 的那一季（q2 / q4 服务端报 100005）。🔴 规则同累计表：都不传时返回全部历史报告期，只要最新一期就传 `"latest"`。⚠️ 返回行的 `period` 是报告名：除一季报外都是单季值，中报、三季报两行与累计表同名，年报行写作「2025年报」，别按标签与累计表合并。 |
 | `report_type` | `Any` | 否 | `None` | `None` | 报表类型：`consolidated` 合并（默认）/ `consolidatedRestated` 合并（调整）/ `standalone` 母公司 / `standaloneRestated` 母公司（调整）；支持单值或列表。⚠️ 返回的是最新版本数值：重述过的报告期在 `consolidated` 下也是重述后数值，`announcementDate` 是该数值所属公告的日期，`earliestAnncDate` 是该期首次公告日。做时点回测别把这些数值按 `earliestAnncDate` 回填（会用到当时还没公布的重述值）；数值从 `announcementDate` 起可得，首次披露的原始数不在返回里。 |
 | `field` | `Any` | 否 | `None` | `None` | 返回字段名或字段名列表；None 表示返回完整报表。写了不存在的字段名整条报 100005 并点名，不确定字段名就别传。 |
@@ -1146,10 +1146,10 @@ export GANGTISE_SECRET_KEY=sk_xxx
 | 参数 | 类型 | 必填 | 默认值 | 示例 | 说明 |
 | --- | --- | --- | --- | --- | --- |
 | `security_code` | `str` | 是 | - | `"000001.SZ"` | 单个证券代码，例如 000001.SZ、600519.SH、00700.HK。 |
-| `start_date` | `str \| None` | 否 | `None` | `"2026-05-01"` | 开始日期，格式通常为 YYYY-MM-DD；单传返回区间内各期，与 `fiscal_year` 都给时按日期取。 |
+| `start_date` | `str \| None` | 否 | `None` | `"2026-05-01"` | 开始日期，格式通常为 YYYY-MM-DD；单传返回区间内各期，与 `fiscal_year` 都给时按日期取。🔴 早于账号可查下界的报告期不返回、不报错（整段在界外才报 110003），按返回行的 `endDate` 核对；起始日早于下界时 SDK 用同一接口补查确认后发 UserWarning（带日期的查询通常多一个免费请求）。 |
 | `end_date` | `str \| None` | 否 | `None` | `"2026-05-28"` | 结束日期，格式通常为 YYYY-MM-DD。 |
-| `fiscal_year` | `Any` | 否 | `None` | `2025` | 财年过滤，支持单值或列表；单传返回该年各期，与日期都给时按日期取。 |
-| `period` | `Any` | 否 | `None` | `"annual"` | 报告期：q1/interim/q3/annual/latest，支持单值或列表；年份放 `fiscal_year`（`"2025annual"` 这种写法服务端报 100005）。🔴 与 `fiscal_year`、日期都不传时返回全部历史报告期，只要最新一期就传 `"latest"`；`latest` 不受年份 / 日期约束，与其他取值同传时另加上最新一期。多期结果不按报告期排序，按 `endDate` 排好再用。 |
+| `fiscal_year` | `Any` | 否 | `None` | `2025` | 财年过滤，支持单值或列表；单传返回该年各期，与日期都给时按日期取。🔴 早于账号可查下界的年份不返回、不报错（全部在界外才报 110003；带 `latest` 时只返回最新一期、不报错），按返回行的 `fiscalYear` 核对；较早的年份没返回且早于下界时 SDK 补查确认后发 UserWarning。 |
+| `period` | `Any` | 否 | `None` | `"annual"` | 报告期：q1/interim/q3/annual/latest，支持单值或列表；年份放 `fiscal_year`（`"2025annual"` 这种写法服务端报 100005）。🔴 与 `fiscal_year`、日期都不传时返回全部历史报告期，只要最新一期就传 `"latest"`；`latest` 不受年份 / 日期约束，与其他取值同传时另加上最新一期（返回了范围外的报告期时发 UserWarning）。多期结果按 `endDate` 升序返回。 |
 | `report_type` | `Any` | 否 | `None` | `None` | 报表类型：`consolidated` 合并（默认）/ `consolidatedRestated` 合并（调整）/ `standalone` 母公司 / `standaloneRestated` 母公司（调整）；支持单值或列表。⚠️ 返回的是最新版本数值：重述过的报告期在 `consolidated` 下也是重述后数值，`announcementDate` 是该数值所属公告的日期，`earliestAnncDate` 是该期首次公告日。做时点回测别把这些数值按 `earliestAnncDate` 回填（会用到当时还没公布的重述值）；数值从 `announcementDate` 起可得，首次披露的原始数不在返回里。 |
 | `field` | `Any` | 否 | `None` | `None` | 返回字段名或字段名列表；None 表示返回完整报表。写了不存在的字段名整条报 100005 并点名，不确定字段名就别传。 |
 | `raw` | `bool` | 否 | `False` | `False` | 返回原始 API data；False 时尽量转换为 pandas.DataFrame。 |
@@ -1164,10 +1164,10 @@ export GANGTISE_SECRET_KEY=sk_xxx
 | 参数 | 类型 | 必填 | 默认值 | 示例 | 说明 |
 | --- | --- | --- | --- | --- | --- |
 | `security_code` | `str` | 是 | - | `"000001.SZ"` | 单个证券代码，例如 000001.SZ、600519.SH、00700.HK。 |
-| `start_date` | `str \| None` | 否 | `None` | `"2026-05-01"` | 开始日期，格式通常为 YYYY-MM-DD；单传返回区间内各期，与 `fiscal_year` 都给时按日期取。 |
+| `start_date` | `str \| None` | 否 | `None` | `"2026-05-01"` | 开始日期，格式通常为 YYYY-MM-DD；单传返回区间内各期，与 `fiscal_year` 都给时按日期取。🔴 早于账号可查下界的报告期不返回、不报错（整段在界外才报 110003），按返回行的 `endDate` 核对；起始日早于下界时 SDK 用同一接口补查确认后发 UserWarning（带日期的查询通常多一个免费请求）。 |
 | `end_date` | `str \| None` | 否 | `None` | `"2026-05-28"` | 结束日期，格式通常为 YYYY-MM-DD。 |
-| `fiscal_year` | `Any` | 否 | `None` | `2025` | 财年过滤，支持单值或列表；单传返回该年各期，与日期都给时按日期取。 |
-| `period` | `Any` | 否 | `None` | `"annual"` | 报告期：q1/interim/q3/annual/latest，支持单值或列表；年份放 `fiscal_year`（`"2025annual"` 这种写法服务端报 100005）。🔴 与 `fiscal_year`、日期都不传时返回全部历史报告期，只要最新一期就传 `"latest"`；`latest` 不受年份 / 日期约束，与其他取值同传时另加上最新一期。多期结果不按报告期排序，按 `endDate` 排好再用。 |
+| `fiscal_year` | `Any` | 否 | `None` | `2025` | 财年过滤，支持单值或列表；单传返回该年各期，与日期都给时按日期取。🔴 早于账号可查下界的年份不返回、不报错（全部在界外才报 110003；带 `latest` 时只返回最新一期、不报错），按返回行的 `fiscalYear` 核对；较早的年份没返回且早于下界时 SDK 补查确认后发 UserWarning。 |
+| `period` | `Any` | 否 | `None` | `"annual"` | 报告期：q1/interim/q3/annual/latest，支持单值或列表；年份放 `fiscal_year`（`"2025annual"` 这种写法服务端报 100005）。🔴 与 `fiscal_year`、日期都不传时返回全部历史报告期，只要最新一期就传 `"latest"`；`latest` 不受年份 / 日期约束，与其他取值同传时另加上最新一期（返回了范围外的报告期时发 UserWarning）。多期结果按 `endDate` 升序返回。 |
 | `report_type` | `Any` | 否 | `None` | `None` | 报表类型：`consolidated` 合并（默认）/ `consolidatedRestated` 合并（调整）/ `standalone` 母公司 / `standaloneRestated` 母公司（调整）；支持单值或列表。⚠️ 返回的是最新版本数值：重述过的报告期在 `consolidated` 下也是重述后数值，`announcementDate` 是该数值所属公告的日期，`earliestAnncDate` 是该期首次公告日。做时点回测别把这些数值按 `earliestAnncDate` 回填（会用到当时还没公布的重述值）；数值从 `announcementDate` 起可得，首次披露的原始数不在返回里。 |
 | `field` | `Any` | 否 | `None` | `None` | 返回字段名或字段名列表；None 表示返回完整报表。写了不存在的字段名整条报 100005 并点名，不确定字段名就别传。 |
 | `raw` | `bool` | 否 | `False` | `False` | 返回原始 API data；False 时尽量转换为 pandas.DataFrame。 |
@@ -1182,9 +1182,9 @@ export GANGTISE_SECRET_KEY=sk_xxx
 | 参数 | 类型 | 必填 | 默认值 | 示例 | 说明 |
 | --- | --- | --- | --- | --- | --- |
 | `security_code` | `str` | 是 | - | `"000001.SZ"` | 单个证券代码，例如 000001.SZ、600519.SH、00700.HK。 |
-| `start_date` | `str \| None` | 否 | `None` | `"2026-05-01"` | 开始日期，格式通常为 YYYY-MM-DD；单传返回区间内各期，与 `fiscal_year` 都给时按日期取。 |
+| `start_date` | `str \| None` | 否 | `None` | `"2026-05-01"` | 开始日期，格式通常为 YYYY-MM-DD；单传返回区间内各期，与 `fiscal_year` 都给时按日期取。🔴 早于账号可查下界的报告期不返回、不报错（整段在界外才报 110003），按返回行的 `endDate` 核对；起始日早于下界时 SDK 用同一接口补查确认后发 UserWarning（带日期的查询通常多一个免费请求）。 |
 | `end_date` | `str \| None` | 否 | `None` | `"2026-05-28"` | 结束日期，格式通常为 YYYY-MM-DD。 |
-| `fiscal_year` | `Any` | 否 | `None` | `2025` | 财年过滤，支持单值或列表；单传返回该年各期，与日期都给时按日期取。 |
+| `fiscal_year` | `Any` | 否 | `None` | `2025` | 财年过滤，支持单值或列表；单传返回该年各期，与日期都给时按日期取。🔴 早于账号可查下界的年份不返回、不报错（全部在界外才报 110003；带 `latest` 时只返回最新一期、不报错），按返回行的 `fiscalYear` 核对；较早的年份没返回且早于下界时 SDK 补查确认后发 UserWarning。 |
 | `period` | `Any` | 否 | `None` | `"q1"` | 单季报告期：q1/interim/q3/annual/latest，支持单值或列表；`interim`、`annual` 分别是截至 6/30、12/31 的那一季（q2 / q4 服务端报 100005）。🔴 规则同累计表：都不传时返回全部历史报告期，只要最新一期就传 `"latest"`。⚠️ 返回行的 `period` 是报告名：除一季报外都是单季值，中报、三季报两行与累计表同名，年报行写作「2025年报」，别按标签与累计表合并。 |
 | `report_type` | `Any` | 否 | `None` | `None` | 报表类型：`consolidated` 合并（默认）/ `consolidatedRestated` 合并（调整）/ `standalone` 母公司 / `standaloneRestated` 母公司（调整）；支持单值或列表。⚠️ 返回的是最新版本数值：重述过的报告期在 `consolidated` 下也是重述后数值，`announcementDate` 是该数值所属公告的日期，`earliestAnncDate` 是该期首次公告日。做时点回测别把这些数值按 `earliestAnncDate` 回填（会用到当时还没公布的重述值）；数值从 `announcementDate` 起可得，首次披露的原始数不在返回里。 |
 | `field` | `Any` | 否 | `None` | `None` | 返回字段名或字段名列表；None 表示返回完整报表。写了不存在的字段名整条报 100005 并点名，不确定字段名就别传。 |
@@ -1200,10 +1200,10 @@ export GANGTISE_SECRET_KEY=sk_xxx
 | 参数 | 类型 | 必填 | 默认值 | 示例 | 说明 |
 | --- | --- | --- | --- | --- | --- |
 | `security_code` | `str` | 是 | - | `"000001.SZ"` | 单个证券代码，例如 000001.SZ、600519.SH、00700.HK。 |
-| `start_date` | `str \| None` | 否 | `None` | `"2026-05-01"` | 开始日期，格式通常为 YYYY-MM-DD；单传返回区间内各期，与 `fiscal_year` 都给时按日期取。 |
+| `start_date` | `str \| None` | 否 | `None` | `"2026-05-01"` | 开始日期，格式通常为 YYYY-MM-DD；单传返回区间内各期，与 `fiscal_year` 都给时按日期取。🔴 早于账号可查下界的报告期不返回、不报错（整段在界外才报 110003），按返回行的 `endDate` 核对；起始日早于下界时 SDK 用同一接口补查确认后发 UserWarning（带日期的查询通常多一个免费请求）。 |
 | `end_date` | `str \| None` | 否 | `None` | `"2026-05-28"` | 结束日期，格式通常为 YYYY-MM-DD。 |
-| `fiscal_year` | `Any` | 否 | `None` | `2025` | 财年过滤，支持单值或列表；单传返回该年各期，与日期都给时按日期取。🔴 按期末（`endDate`）所在的自然年算：非 12 月财年的公司与 `period` 标签的财年不同（3 月财年公司的「2027一季报」在 `2026` 下），按公司财年取数改用日期区间。 |
-| `period` | `Any` | 否 | `None` | `"annual"` | 港股报告期：q1/h1/q3/h2/nsd/annual/latest，支持单值或列表。🔴 与 `fiscal_year`、日期都不传时返回全部历史报告期，只要最新一期就传 `"latest"`；`latest` 单传不受年份 / 日期约束，与其他取值同传时不另加最新一期。多期结果不按报告期排序，按 `endDate` 排好再用。⚠️ 只给 `"latest"` 时（带不带年份 / 日期都一样）可能回两行：同一 `endDate`，`period` 为空串那行是最近一个季度的单季值，要累计数取 `period` 非空那行，两行先后不固定。 |
+| `fiscal_year` | `Any` | 否 | `None` | `2025` | 财年过滤，支持单值或列表；单传返回该年各期，与日期都给时按日期取。🔴 非 12 月财年的公司按公司财年，与 `period` 标签的年份一致（3 月财年公司的「2027一季报」在 `2027` 下）；按 `endDate` 所在的自然年取数改用日期区间。🔴 早于账号可查下界的年份不返回、不报错（全部在界外才报 110003；带 `latest` 时只返回最新一期、不报错），按返回行的 `fiscalYear` 核对；较早的年份没返回且早于下界时 SDK 补查确认后发 UserWarning。 |
+| `period` | `Any` | 否 | `None` | `"annual"` | 港股报告期：q1/h1/q3/h2/nsd/annual/latest，支持单值或列表。🔴 与 `fiscal_year`、日期都不传时返回全部历史报告期，只要最新一期就传 `"latest"`；`latest` 单传不受年份 / 日期约束，与其他取值同传时不另加最新一期（年份整段早于账号可查下界时只返回最新一期）。多期结果按 `endDate` 升序返回。 |
 | `report_type` | `Any` | 否 | `None` | `None` | 报表类型：`consolidated` 合并（默认）/ `consolidatedRestated` 合并（调整）/ `standalone` 母公司 / `standaloneRestated` 母公司（调整）；支持单值或列表。 |
 | `field` | `Any` | 否 | `None` | `None` | 返回字段名或字段名列表；None 表示返回完整报表。写了不存在的字段名整条报 100005 并点名，不确定字段名就别传。 |
 | `raw` | `bool` | 否 | `False` | `False` | 返回原始 API data；False 时尽量转换为 pandas.DataFrame。 |
@@ -1218,10 +1218,10 @@ export GANGTISE_SECRET_KEY=sk_xxx
 | 参数 | 类型 | 必填 | 默认值 | 示例 | 说明 |
 | --- | --- | --- | --- | --- | --- |
 | `security_code` | `str` | 是 | - | `"000001.SZ"` | 单个证券代码，例如 000001.SZ、600519.SH、00700.HK。 |
-| `start_date` | `str \| None` | 否 | `None` | `"2026-05-01"` | 开始日期，格式通常为 YYYY-MM-DD；单传返回区间内各期，与 `fiscal_year` 都给时按日期取。 |
+| `start_date` | `str \| None` | 否 | `None` | `"2026-05-01"` | 开始日期，格式通常为 YYYY-MM-DD；单传返回区间内各期，与 `fiscal_year` 都给时按日期取。🔴 早于账号可查下界的报告期不返回、不报错（整段在界外才报 110003），按返回行的 `endDate` 核对；起始日早于下界时 SDK 用同一接口补查确认后发 UserWarning（带日期的查询通常多一个免费请求）。 |
 | `end_date` | `str \| None` | 否 | `None` | `"2026-05-28"` | 结束日期，格式通常为 YYYY-MM-DD。 |
-| `fiscal_year` | `Any` | 否 | `None` | `2025` | 财年过滤，支持单值或列表；单传返回该年各期，与日期都给时按日期取。🔴 按期末（`endDate`）所在的自然年算：非 12 月财年的公司与 `period` 标签的财年不同（3 月财年公司的「2027一季报」在 `2026` 下），按公司财年取数改用日期区间。 |
-| `period` | `Any` | 否 | `None` | `"annual"` | 港股报告期：q1/h1/q3/h2/nsd/annual/latest，支持单值或列表。🔴 与 `fiscal_year`、日期都不传时返回全部历史报告期，只要最新一期就传 `"latest"`；`latest` 单传不受年份 / 日期约束，与其他取值同传时不另加最新一期。多期结果不按报告期排序，按 `endDate` 排好再用。 |
+| `fiscal_year` | `Any` | 否 | `None` | `2025` | 财年过滤，支持单值或列表；单传返回该年各期，与日期都给时按日期取。🔴 非 12 月财年的公司按公司财年，与 `period` 标签的年份一致（3 月财年公司的「2027一季报」在 `2027` 下）；按 `endDate` 所在的自然年取数改用日期区间。🔴 早于账号可查下界的年份不返回、不报错（全部在界外才报 110003；带 `latest` 时只返回最新一期、不报错），按返回行的 `fiscalYear` 核对；较早的年份没返回且早于下界时 SDK 补查确认后发 UserWarning。 |
+| `period` | `Any` | 否 | `None` | `"annual"` | 港股报告期：q1/h1/q3/h2/nsd/annual/latest，支持单值或列表。🔴 与 `fiscal_year`、日期都不传时返回全部历史报告期，只要最新一期就传 `"latest"`；`latest` 单传不受年份 / 日期约束，与其他取值同传时不另加最新一期（年份整段早于账号可查下界时只返回最新一期）。多期结果按 `endDate` 升序返回。 |
 | `report_type` | `Any` | 否 | `None` | `None` | 报表类型：`consolidated` 合并（默认）/ `consolidatedRestated` 合并（调整）/ `standalone` 母公司 / `standaloneRestated` 母公司（调整）；支持单值或列表。 |
 | `field` | `Any` | 否 | `None` | `None` | 返回字段名或字段名列表；None 表示返回完整报表。写了不存在的字段名整条报 100005 并点名，不确定字段名就别传。 |
 | `raw` | `bool` | 否 | `False` | `False` | 返回原始 API data；False 时尽量转换为 pandas.DataFrame。 |
@@ -1236,10 +1236,10 @@ export GANGTISE_SECRET_KEY=sk_xxx
 | 参数 | 类型 | 必填 | 默认值 | 示例 | 说明 |
 | --- | --- | --- | --- | --- | --- |
 | `security_code` | `str` | 是 | - | `"000001.SZ"` | 单个证券代码，例如 000001.SZ、600519.SH、00700.HK。 |
-| `start_date` | `str \| None` | 否 | `None` | `"2026-05-01"` | 开始日期，格式通常为 YYYY-MM-DD；单传返回区间内各期，与 `fiscal_year` 都给时按日期取。 |
+| `start_date` | `str \| None` | 否 | `None` | `"2026-05-01"` | 开始日期，格式通常为 YYYY-MM-DD；单传返回区间内各期，与 `fiscal_year` 都给时按日期取。🔴 早于账号可查下界的报告期不返回、不报错（整段在界外才报 110003），按返回行的 `endDate` 核对；起始日早于下界时 SDK 用同一接口补查确认后发 UserWarning（带日期的查询通常多一个免费请求）。 |
 | `end_date` | `str \| None` | 否 | `None` | `"2026-05-28"` | 结束日期，格式通常为 YYYY-MM-DD。 |
-| `fiscal_year` | `Any` | 否 | `None` | `2025` | 财年过滤，支持单值或列表；单传返回该年各期，与日期都给时按日期取。🔴 按期末（`endDate`）所在的自然年算：非 12 月财年的公司与 `period` 标签的财年不同（3 月财年公司的「2027一季报」在 `2026` 下），按公司财年取数改用日期区间。 |
-| `period` | `Any` | 否 | `None` | `"annual"` | 港股报告期：q1/h1/q3/h2/nsd/annual/latest，支持单值或列表。🔴 与 `fiscal_year`、日期都不传时返回全部历史报告期，只要最新一期就传 `"latest"`；`latest` 单传不受年份 / 日期约束，与其他取值同传时不另加最新一期。多期结果不按报告期排序，按 `endDate` 排好再用。⚠️ 只给 `"latest"` 时（带不带年份 / 日期都一样）可能回两行：同一 `endDate`，`period` 为空串那行是最近一个季度的单季值，要累计数取 `period` 非空那行，两行先后不固定。 |
+| `fiscal_year` | `Any` | 否 | `None` | `2025` | 财年过滤，支持单值或列表；单传返回该年各期，与日期都给时按日期取。🔴 非 12 月财年的公司按公司财年，与 `period` 标签的年份一致（3 月财年公司的「2027一季报」在 `2027` 下）；按 `endDate` 所在的自然年取数改用日期区间。🔴 早于账号可查下界的年份不返回、不报错（全部在界外才报 110003；带 `latest` 时只返回最新一期、不报错），按返回行的 `fiscalYear` 核对；较早的年份没返回且早于下界时 SDK 补查确认后发 UserWarning。 |
+| `period` | `Any` | 否 | `None` | `"annual"` | 港股报告期：q1/h1/q3/h2/nsd/annual/latest，支持单值或列表。🔴 与 `fiscal_year`、日期都不传时返回全部历史报告期，只要最新一期就传 `"latest"`；`latest` 单传不受年份 / 日期约束，与其他取值同传时不另加最新一期（年份整段早于账号可查下界时只返回最新一期）。多期结果按 `endDate` 升序返回。 |
 | `report_type` | `Any` | 否 | `None` | `None` | 报表类型：`consolidated` 合并（默认）/ `consolidatedRestated` 合并（调整）/ `standalone` 母公司 / `standaloneRestated` 母公司（调整）；支持单值或列表。 |
 | `field` | `Any` | 否 | `None` | `None` | 返回字段名或字段名列表；None 表示返回完整报表。写了不存在的字段名整条报 100005 并点名，不确定字段名就别传。 |
 | `raw` | `bool` | 否 | `False` | `False` | 返回原始 API data；False 时尽量转换为 pandas.DataFrame。 |
@@ -1254,10 +1254,10 @@ export GANGTISE_SECRET_KEY=sk_xxx
 | 参数 | 类型 | 必填 | 默认值 | 示例 | 说明 |
 | --- | --- | --- | --- | --- | --- |
 | `security_code` | `str` | 是 | - | `"AAPL.O"` | 单个美股代码，例如 AAPL.O、TSLA.O。 |
-| `start_date` | `str \| None` | 否 | `None` | `"2024-01-01"` | 开始日期，格式通常为 YYYY-MM-DD；与 `fiscal_year` 都给时按日期取。🔴 一次只取一个财年，区间别覆盖同一报告期的两个期末（见 `period`）。 |
+| `start_date` | `str \| None` | 否 | `None` | `"2024-01-01"` | 开始日期，格式通常为 YYYY-MM-DD；单传返回区间内各期，与 `fiscal_year` 都给时按日期取。🔴 早于账号可查下界的报告期不返回、不报错（整段在界外才报 110003），按返回行的 `endDate` 核对；起始日早于下界时 SDK 用同一接口补查确认后发 UserWarning（带日期的查询通常多一个免费请求）。 |
 | `end_date` | `str \| None` | 否 | `None` | `"2026-05-28"` | 结束日期，格式通常为 YYYY-MM-DD。 |
-| `fiscal_year` | `Any` | 否 | `None` | `2025` | 财年过滤，支持单值或列表。🔴 一次只取一个财年：给多个时每种报告期与 `report_type` 的组合只返回其中一年、不报错（SDK 发 UserWarning），多年按年逐个查。美股财年按公司财年计。 |
-| `period` | `Any` | 否 | `None` | `"annual"` | 美股报告期：q1/h1/q3/nsd/annual/latest，支持单值或列表。🔴 跨多个财年（含年份与日期都不传、`"annual"` 单传）时，每种报告期与 `report_type` 的组合只返回其中一年、不一定是最新、不报错（SDK 发 UserWarning）；只要最新一期就传 `"latest"`，与其他取值同传时不另加最新一期。多期结果不按报告期排序，按 `endDate` 排好再用。⚠️ 只给 `"latest"` 时（带不带年份 / 日期都一样）可能回两行：同一 `endDate`，`period` 为空串那行是最近一个季度的单季值，要累计数取 `period` 非空那行，两行先后不固定。 |
+| `fiscal_year` | `Any` | 否 | `None` | `2025` | 财年过滤，支持单值或列表；跨多个财年时逐年返回，与日期都给时按日期取。美股财年按公司财年计。🔴 早于账号可查下界的年份不返回、不报错（全部在界外才报 110003；带 `latest` 时只返回最新一期、不报错），按返回行的 `fiscalYear` 核对；较早的年份没返回且早于下界时 SDK 补查确认后发 UserWarning。 |
+| `period` | `Any` | 否 | `None` | `"annual"` | 美股报告期：q1/h1/q3/nsd/annual/latest，支持单值或列表。🔴 与 `fiscal_year`、日期都不传时返回全部历史报告期（`"annual"` 单传即历年年报），只要最新一期就传 `"latest"`；`latest` 不受年份 / 日期约束，与其他取值同传时不另加最新一期（年份整段早于账号可查下界时只返回最新一期）。多期结果按 `endDate` 升序返回。 |
 | `report_type` | `Any` | 否 | `None` | `None` | 报表类型：`consolidated` 合并（默认）/ `consolidatedRestated` 合并（调整）/ `standalone` 母公司 / `standaloneRestated` 母公司（调整）；支持单值或列表。 |
 | `field` | `Any` | 否 | `None` | `None` | 返回字段名或字段名列表；None 表示返回完整报表。写了不存在的字段名整条报 100005 并点名，不确定字段名就别传。 |
 | `raw` | `bool` | 否 | `False` | `False` | 返回原始 API data；False 时尽量转换为 pandas.DataFrame。 |
@@ -1272,10 +1272,10 @@ export GANGTISE_SECRET_KEY=sk_xxx
 | 参数 | 类型 | 必填 | 默认值 | 示例 | 说明 |
 | --- | --- | --- | --- | --- | --- |
 | `security_code` | `str` | 是 | - | `"AAPL.O"` | 单个美股代码，例如 AAPL.O、TSLA.O。 |
-| `start_date` | `str \| None` | 否 | `None` | `"2024-01-01"` | 开始日期，格式通常为 YYYY-MM-DD；与 `fiscal_year` 都给时按日期取。🔴 一次只取一个财年，区间别覆盖同一报告期的两个期末（见 `period`）。 |
+| `start_date` | `str \| None` | 否 | `None` | `"2024-01-01"` | 开始日期，格式通常为 YYYY-MM-DD；单传返回区间内各期，与 `fiscal_year` 都给时按日期取。🔴 早于账号可查下界的报告期不返回、不报错（整段在界外才报 110003），按返回行的 `endDate` 核对；起始日早于下界时 SDK 用同一接口补查确认后发 UserWarning（带日期的查询通常多一个免费请求）。 |
 | `end_date` | `str \| None` | 否 | `None` | `"2026-05-28"` | 结束日期，格式通常为 YYYY-MM-DD。 |
-| `fiscal_year` | `Any` | 否 | `None` | `2025` | 财年过滤，支持单值或列表。🔴 一次只取一个财年：给多个时每种报告期与 `report_type` 的组合只返回其中一年、不报错（SDK 发 UserWarning），多年按年逐个查。美股财年按公司财年计。 |
-| `period` | `Any` | 否 | `None` | `"annual"` | 美股报告期：q1/h1/q3/nsd/annual/latest，支持单值或列表。🔴 跨多个财年（含年份与日期都不传、`"annual"` 单传）时，每种报告期与 `report_type` 的组合只返回其中一年、不一定是最新、不报错（SDK 发 UserWarning）；只要最新一期就传 `"latest"`，与其他取值同传时不另加最新一期。多期结果不按报告期排序，按 `endDate` 排好再用。 |
+| `fiscal_year` | `Any` | 否 | `None` | `2025` | 财年过滤，支持单值或列表；跨多个财年时逐年返回，与日期都给时按日期取。美股财年按公司财年计。🔴 早于账号可查下界的年份不返回、不报错（全部在界外才报 110003；带 `latest` 时只返回最新一期、不报错），按返回行的 `fiscalYear` 核对；较早的年份没返回且早于下界时 SDK 补查确认后发 UserWarning。 |
+| `period` | `Any` | 否 | `None` | `"annual"` | 美股报告期：q1/h1/q3/nsd/annual/latest，支持单值或列表。🔴 与 `fiscal_year`、日期都不传时返回全部历史报告期（`"annual"` 单传即历年年报），只要最新一期就传 `"latest"`；`latest` 不受年份 / 日期约束，与其他取值同传时不另加最新一期（年份整段早于账号可查下界时只返回最新一期）。多期结果按 `endDate` 升序返回。 |
 | `report_type` | `Any` | 否 | `None` | `None` | 报表类型：`consolidated` 合并（默认）/ `consolidatedRestated` 合并（调整）/ `standalone` 母公司 / `standaloneRestated` 母公司（调整）；支持单值或列表。 |
 | `field` | `Any` | 否 | `None` | `None` | 返回字段名或字段名列表；None 表示返回完整报表。写了不存在的字段名整条报 100005 并点名，不确定字段名就别传。 |
 | `raw` | `bool` | 否 | `False` | `False` | 返回原始 API data；False 时尽量转换为 pandas.DataFrame。 |
@@ -1290,10 +1290,10 @@ export GANGTISE_SECRET_KEY=sk_xxx
 | 参数 | 类型 | 必填 | 默认值 | 示例 | 说明 |
 | --- | --- | --- | --- | --- | --- |
 | `security_code` | `str` | 是 | - | `"AAPL.O"` | 单个美股代码，例如 AAPL.O、TSLA.O。 |
-| `start_date` | `str \| None` | 否 | `None` | `"2024-01-01"` | 开始日期，格式通常为 YYYY-MM-DD；与 `fiscal_year` 都给时按日期取。🔴 一次只取一个财年，区间别覆盖同一报告期的两个期末（见 `period`）。 |
+| `start_date` | `str \| None` | 否 | `None` | `"2024-01-01"` | 开始日期，格式通常为 YYYY-MM-DD；单传返回区间内各期，与 `fiscal_year` 都给时按日期取。🔴 早于账号可查下界的报告期不返回、不报错（整段在界外才报 110003），按返回行的 `endDate` 核对；起始日早于下界时 SDK 用同一接口补查确认后发 UserWarning（带日期的查询通常多一个免费请求）。 |
 | `end_date` | `str \| None` | 否 | `None` | `"2026-05-28"` | 结束日期，格式通常为 YYYY-MM-DD。 |
-| `fiscal_year` | `Any` | 否 | `None` | `2025` | 财年过滤，支持单值或列表。🔴 一次只取一个财年：给多个时每种报告期与 `report_type` 的组合只返回其中一年、不报错（SDK 发 UserWarning），多年按年逐个查。美股财年按公司财年计。 |
-| `period` | `Any` | 否 | `None` | `"annual"` | 美股报告期：q1/h1/q3/nsd/annual/latest，支持单值或列表。🔴 跨多个财年（含年份与日期都不传、`"annual"` 单传）时，每种报告期与 `report_type` 的组合只返回其中一年、不一定是最新、不报错（SDK 发 UserWarning）；只要最新一期就传 `"latest"`，与其他取值同传时不另加最新一期。多期结果不按报告期排序，按 `endDate` 排好再用。⚠️ 只给 `"latest"` 时（带不带年份 / 日期都一样）可能回两行：同一 `endDate`，`period` 为空串那行是最近一个季度的单季值，要累计数取 `period` 非空那行，两行先后不固定。 |
+| `fiscal_year` | `Any` | 否 | `None` | `2025` | 财年过滤，支持单值或列表；跨多个财年时逐年返回，与日期都给时按日期取。美股财年按公司财年计。🔴 早于账号可查下界的年份不返回、不报错（全部在界外才报 110003；带 `latest` 时只返回最新一期、不报错），按返回行的 `fiscalYear` 核对；较早的年份没返回且早于下界时 SDK 补查确认后发 UserWarning。 |
+| `period` | `Any` | 否 | `None` | `"annual"` | 美股报告期：q1/h1/q3/nsd/annual/latest，支持单值或列表。🔴 与 `fiscal_year`、日期都不传时返回全部历史报告期（`"annual"` 单传即历年年报），只要最新一期就传 `"latest"`；`latest` 不受年份 / 日期约束，与其他取值同传时不另加最新一期（年份整段早于账号可查下界时只返回最新一期）。多期结果按 `endDate` 升序返回。 |
 | `report_type` | `Any` | 否 | `None` | `None` | 报表类型：`consolidated` 合并（默认）/ `consolidatedRestated` 合并（调整）/ `standalone` 母公司 / `standaloneRestated` 母公司（调整）；支持单值或列表。 |
 | `field` | `Any` | 否 | `None` | `None` | 返回字段名或字段名列表；None 表示返回完整报表。写了不存在的字段名整条报 100005 并点名，不确定字段名就别传。 |
 | `raw` | `bool` | 否 | `False` | `False` | 返回原始 API data；False 时尽量转换为 pandas.DataFrame。 |
@@ -1326,7 +1326,7 @@ export GANGTISE_SECRET_KEY=sk_xxx
 | --- | --- | --- | --- | --- | --- |
 | `security_code` | `str` | 是 | - | `"600519.SH"` | 单个 A 股证券代码（港股 / 美股报 120001）。 |
 | `indicator` | `str` | 是 | - | `"peTtm"` | 估值指标：peTtm / pbMrq / peg / psTtm / pcfTtm / em。 |
-| `start_date` | `str \| None` | 否 | `None` | `"2025-01-01"` | 开始日期 YYYY-MM-DD。早于账号回溯下界时接口从下界起返回、不报错；首行晚于 start_date 时发 UserWarning（上市较晚或撞了权限窗口）。 |
+| `start_date` | `str \| None` | 否 | `None` | `"2025-01-01"` | 开始日期 YYYY-MM-DD；省略时为结束日的一年前。🔴 分位 / 均值 / 中位数 / ±1 标准差都按 start_date 到 end_date 统计，不是全历史：要 N 年的历史分位就把它设到 N 年前（并把 limit 设到不小于区间天数），limit 不改变统计区间。早于账号回溯下界时接口从下界起返回、不报错；首行晚于 start_date 时发 UserWarning（上市较晚或撞了权限窗口）。 |
 | `end_date` | `str \| None` | 否 | `None` | `"2026-05-28"` | 结束日期 YYYY-MM-DD。 |
 | `limit` | `int \| None` | 否 | `None` | `600` | 返回行数上限，省略时按接口默认 2000 显式发送（正整数，否则本地抛 ValidationError）。🔴 序列按自然日逐日一行（含周末），超出时接口**保留最近的行、丢掉区间开头**；行数撞满即标 partial + UserWarning（首行恰好就是 start_date 时不标）。取 N 年设 limit ≥ 366 × N。 |
 | `field` | `Any` | 否 | `None` | `["value", "percentileRank"]` | 返回字段，至少含一个数值列（value / percentileRank / average / median / upper1Std / lower1Std）：只传 tradeDate 时接口返回 0 行不报错（SDK 发 UserWarning）；不存在的名字（含 securityCode）整条报 100005 并点名。tradeDate 总在第一列返回，SDK 发请求前去掉它并去重（只传 tradeDate 一项时照常发）。 |
@@ -1344,10 +1344,10 @@ export GANGTISE_SECRET_KEY=sk_xxx
 | --- | --- | --- | --- | --- | --- |
 | `security_code` | `str` | 是 | - | `"000001.SZ"` | 单个证券代码，例如 000001.SZ、600519.SH、00700.HK。 |
 | `holder_type` | `str` | 是 | - | `"top10"` | 股东类型，例如 top10 或 top10Float。 |
-| `start_date` | `str \| None` | 否 | `None` | `"2026-05-01"` | 开始日期，格式通常为 YYYY-MM-DD；单传返回区间内各期，与 `fiscal_year` 都给时按日期取。 |
+| `start_date` | `str \| None` | 否 | `None` | `"2026-05-01"` | 开始日期，格式通常为 YYYY-MM-DD；单传返回区间内各期，与 `fiscal_year` 都给时按日期取。🔴 早于账号可查下界的报告期不返回、不报错：整段在界外返回空结果、不报 110003（与三大报表不同；带 `latest` 时只返回最新一期），SDK 不提示截断，按返回行的 `reportPeriod` 核对首期。 |
 | `end_date` | `str \| None` | 否 | `None` | `"2026-05-28"` | 结束日期，格式通常为 YYYY-MM-DD。 |
 | `fiscal_year` | `Any` | 否 | `None` | `2025` | 财年过滤，支持单值或列表；单传返回该年各期，与日期都给时按日期取。 |
-| `period` | `Any` | 否 | `None` | `"annual"` | 报告期：q1/interim/q3/annual/latest，支持单值或列表。🔴 与 `fiscal_year`、日期都不传时返回全部报告期，只要最新一期就传 `"latest"`；`latest` 不受年份 / 日期约束，与其他取值同传时另加上最新一期。多期结果按 `reportPeriod` 分组、期内按 `rank` 排，每期行数不固定，别按十行切分。 |
+| `period` | `Any` | 否 | `None` | `"annual"` | 报告期：q1/interim/q3/annual/latest，支持单值或列表。🔴 与 `fiscal_year`、日期都不传时返回全部报告期，只要最新一期就传 `"latest"`；`latest` 不受年份 / 日期约束，与其他取值同传时另加上最新一期（返回了范围外的报告期时发 UserWarning）。多期结果按 `reportPeriod` 分组、期内按 `rank` 排，每期行数不固定，别按十行切分。 |
 | `raw` | `bool` | 否 | `False` | `False` | 返回原始 API data；False 时尽量转换为 pandas.DataFrame。 |
 
 ### `fundamental.earning_forecast`
@@ -2243,7 +2243,7 @@ AI 从专家会议、会议纪要提炼的个股情报：一行 = 主体公司 `
 | `security` | `Any` | 是 | - | `"600519.SH"` | 证券代码或代码列表，也接受板块 ID（reference.sector_search 的 10 位 sectorId，与代码混传取并集；服务端展开成**全部成分股**）。🔴 单次上限 30000 单元格（证券数 × 指标数），超出报 100006、不返回部分结果，按乘积拆批。 |
 | `currency` | `str \| None` | 否 | `None` | `"CNY"` | 币种：DFT/CNY/HKD/USD/EUR/GBP/JPY/TWD/MOP/AUD（默认 DFT）。 |
 | `scale` | `str \| None` | 否 | `None` | `"8"` | 数量级：0=个 3=千 4=万 6=百万 8=亿 9=十亿（默认 0）。只作用于支持该参数的指标，价格类与金额类可以混查。 |
-| `indicator_param` | `dict[str, dict[str, Any]] \| None` | 否 | `None` | `{"qte_close": {"adjustType": "2"}}` | 单指标参数映射（按 indicatorCode 索引）。参数名以 search 的 parameterList 为准（复权是 **adjustType**，2=前复权 3=后复权；写错名报 100003 并点名）。键名以 Date 结尾的值与 date 同样校验，年在前三种写法统一成 YYYY-MM-DD、年在后本地拒绝。⚠️ 注入的 tradeDate 会被拒，**当且仅当该指标的 parameterList 里没有 tradeDate**。四种情形：① 有 tradeDate → 不用管；② 无 tradeDate 有 reportDate（`is_*` 那族、`finc_roe_avg_avg`）→ 传 reportDate，SDK 自动不再注入；③ 无 tradeDate 但有别的参数（currency / scale / fiscalYear …）→ 传那些参数**再加** `"tradeDate": None`，如 `{"pty_shr_reg": {"currency": "CNY", "tradeDate": None}}`；④ parameterList 为空 → 传 `{}`。tradeDate 与 reportDate 都必填的（如 div_cash_yld）两个都显式给。fiscalYear 等必填参数漏传报 100001 并点名；行业组合指标 `scr_indu_citic` / `scr_indu_sw` / `scr_indu_gics` 的 `industryLevel`（0 全路径、1–4 各级）同样必填。**键必须是 `indicator` 里列出的 code**，未绑定的 code 本地报错。 |
+| `indicator_param` | `dict[str, dict[str, Any]] \| None` | 否 | `None` | `{"qte_close": {"adjustType": "2"}}` | 单指标参数映射（按 indicatorCode 索引）。参数名以 search 的 parameterList 为准（复权是 **adjustType**，2=前复权 3=后复权；写错名报 100003 并点名）。键名以 Date 结尾的值与 date 同样校验，年在前三种写法统一成 YYYY-MM-DD、年在后本地拒绝。⚠️ 注入的 tradeDate 会被拒，**当且仅当该指标的 parameterList 里没有 tradeDate**。四种情形：① 有 tradeDate → 不用管；② 无 tradeDate 有 reportDate（`is_*` 那族、`finc_roe_avg_avg`）→ 传 reportDate，SDK 自动不再注入；③ 无 tradeDate 但有别的参数（currency / scale / fiscalYear …）→ 传那些参数**再加** `"tradeDate": None`，如 `{"pty_shr_reg": {"currency": "CNY", "tradeDate": None}}`；④ parameterList 为空 → 传 `{}`。tradeDate 与 reportDate 都必填的（如 div_cash_yld）只给 reportDate 即可：服务端报缺 tradeDate 时 SDK 把 date 作为它的 tradeDate 补上重发一次（发 UserWarning）；要用的交易日不是 date 时两个都显式给。fiscalYear 等必填参数漏传报 100001 并点名；行业组合指标 `scr_indu_citic` / `scr_indu_sw` / `scr_indu_gics` 的 `industryLevel`（0 全路径、1–4 各级）同样必填。**键必须是 `indicator` 里列出的 code**，未绑定的 code 本地报错。 |
 | `key_by` | `str` | 否 | `"name"` | `"code"` | 列头来源：name=服务端给的指标显示名；code=你传进去的 indicatorCode。服务端按自己的顺序返回列，位置索引不可靠；name 模式还需再查一次 search 才能把显示名映射回 code。非法值发请求前抛 ValidationError。 |
 | `raw` | `bool` | 否 | `False` | `False` | 返回原始 API data；False 时摊平为每行一证券、指标名作列的宽表 DataFrame。 |
 
@@ -2718,7 +2718,7 @@ AI 从专家会议、会议纪要提炼的个股情报：一行 = 主体公司 `
 | 参数 | 类型 | 必填 | 默认值 | 示例 | 说明 |
 | --- | --- | --- | --- | --- | --- |
 | `security` | `str \| Sequence[str]` | 是 | - | `"510300.SH"` | ETF 交易代码，后缀大写（.SH / .SZ）；单值或列表（多只请传列表，字符串不拆分），重复值去掉；空值本地报 ValidationError、不发请求。代码不存在、不带后缀、后缀小写或传成股票代码都返回空结果、不报错。 |
-| `component_code` | `bool` | 否 | `True` | `False` | 接口只返回成分名称；True 时由 SDK 按名称匹配补上带市场后缀的 `componentCode`（用该行 `close` 核对行情，A+H 同名两行据此分开；匹配不到的为 null，并发 UserWarning 列出）。额外请求都免费：证券列表 3 次，表里没有的名称逐个搜索，实时行情每 500 个候选一次、需要时日 K 每 1000 个候选一次（某批含无效代码时拆开重查）；同名证券在两个市场都有时，实时价对上的一方要另一市场那只的近期收盘价对不上才采用；价格留下两个市场的候选时，再用该行 `pctChange` 与日 K 的收盘价 + 涨跌幅核对，对上哪只补哪只，都定不了的在跨市场 ETF 里为 null。False 不发这些请求，返回接口原样的行。 |
+| `component_code` | `bool` | 否 | `True` | `False` | 接口只返回成分名称；True 时由 SDK 按名称匹配补上带市场后缀的 `componentCode`（规则与 CLI v0.54.0 相同）：用该行 `close` 与每只候选近期的日 K 收盘价（按日期）和实时行情核对；没被排除的候选只剩一只、且它在确定的日子（清单那天，推不出时是行情的两个交易日）收在该行价格上才采用，A+H 同名两行据此分开；排除一只候选要看到它近期每个交易日的收盘价（日 K 至少 4 个交易日、与带日期的行情衔接）且没有一天对得上；价格分不开时看该行 `pctChange`，仍分不开的（不论是否同一市场）为 null；两行指向同一只证券时两行都为 null；没有价格可核对的行（债券等）只在成分都属同一市场的 ETF 里按名称取。匹配不到的为 null，并发 UserWarning 列出。与 CLI 一样，日 K 滞后或缺天、记录异常、同名证券并存等边缘情形下仍可能补成错误的代码，按代码使用时 null 的行与已补上的行都请按名称核对。额外请求都免费：证券列表 3 次，表里没有的名称逐个搜索，实时行情每 500 个候选一次、需要时近 20 个自然日的日 K 每 600 个候选一次（某批含无效代码时拆开重查）。False 不发这些请求，返回接口原样的行。 |
 | `raw` | `bool` | 否 | `False` | `False` | 返回原始 API data（{list}，无 total；`componentCode` 同样已补上）；False 时转换为 pandas.DataFrame。 |
 
 ### `fund.etf_share_change`

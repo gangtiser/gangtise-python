@@ -1,6 +1,6 @@
 # gangtise-openapi
 
-[Gangtise OpenAPI](https://openapi.gangtise.com) 的 Python SDK。把 164 个投研数据接口封装成带完整类型签名的 Python 方法，表格类结果直接返回 pandas DataFrame。与 npm CLI [`gangtise-openapi-cli`](https://github.com/gangtiser/gangtise-openapi-cli) v0.53.0 功能对齐。
+[Gangtise OpenAPI](https://openapi.gangtise.com) 的 Python SDK。把 164 个投研数据接口封装成带完整类型签名的 Python 方法，表格类结果直接返回 pandas DataFrame。与 npm CLI [`gangtise-openapi-cli`](https://github.com/gangtiser/gangtise-openapi-cli) v0.54.0 功能对齐。
 
 - **覆盖面**：观点（含海外媒体与投资人观点）、研报、公告、纪要与会议、行情 K 线与资金流向、指数成分权重、财务报表与估值、证券级数据指标（EDE）、债券、公募基金、AI 生成内容、专家情报与管理层情绪、个人云盘、股票池与个股笔记、微信群消息与群文件、联网搜索、PDF 解析。
 - **同步与异步**两套接口，方法与参数一一对应。
@@ -12,6 +12,14 @@
 ## 更新日志
 
 最近 5 个版本（完整记录见 [`CHANGELOG.md`](https://github.com/gangtiser/gangtise-python/blob/main/CHANGELOG.md)）：
+
+### 0.5.10 - 2026-11-29
+- 与 CLI **v0.54.0** 对齐，无新增接口。
+- ⚠️ **服务端口径变化**（SDK 发出的请求不变，旧版本同样受影响）：美股三张表跨多个财年时逐年返回（0.5.8 起的「一次只取一个财年」告警已去掉）；`period="latest"` 单传只回一行；**港股非 12 月财年公司的 `fiscal_year` 与返回的 `fiscalYear` 按公司财年**（与 `period` 标签一致），照 0.5.8 说明用 `fiscal_year=N-1` 取 N 年季报的脚本要改；多期结果按 `endDate` 升序返回。
+- 三大报表的起始日或较早的 `fiscal_year` 早于账号可查下界时发 `UserWarning`（SDK 用同一接口补查确认：免费，带日期的查询通常多一个请求，补查最多等约 5 秒）；`period` 带 `latest` 且返回了年份 / 日期之外的报告期时发 `UserWarning`（三大报表与十大股东）。
+- `fund.etf_pcf_components` 的 `componentCode` 匹配规则与 CLI v0.54.0 一致：只在唯一一只候选证券对得上价格时才填，分不开的行为 `null`。⚠️ 与 CLI 一样，日 K 滞后或缺天、同名证券并存等边缘情形下仍可能补错，按代码使用时请按名称核对。
+- 两个日期都必填的 EDE 指标（`div_cash_yld`、`finc_pe` 等）在 `cross_section` / `screener` 里只给 `reportDate` 即可：服务端报缺 `tradeDate` 时 SDK 把 `date` 补上重发一次。
+- `GANGTISE_PROXY` 带路径或账号编码不对时发请求前报 `ConfigError`；代理对隧道请求回 429 / 500 / 502 / 503 / 504 时自动重试（有 `Retry-After` 按它等）。`lookup.broker_orgs` 的 `C800103710` 改名「加拿大国民银行」。
 
 ### 0.5.9 - 2026-11-23
 - 与 CLI **v0.53.0** 对齐，无新增接口。
@@ -41,13 +49,6 @@
 - `fundamental.main_business` 的 `period` 此前不起作用（请求字段写错，服务端忽略），现在按所选报告期筛选。
 - 文档：帕米尔纪要的 `categoryList` / `marketList` 只在按类别 / 市场筛选时完整；三大报表的 `fiscal_year` 与 `period` 要一起传；A 股报表 `period` 取 `annual` 等值、年份放 `fiscal_year`（此前写的 `"2025annual"` 服务端拒收）。
 
-### 0.5.5 - 2026-11-07
-- 与 CLI **v0.51.0** 对齐，新增 3 个接口，共 **161 个**。
-- **新增**：`ai.expert_intel_list`（AI 专家情报，20 积分/条，自动翻页、额度保护，超时不自动重发）；`reference.index_weight`（指数成分股权重，免费；只有每月最后一个交易日有数，其他日期返回空结果并告警）；`vault.wechat_message_download`（群消息里的文档 / 图片 / 音频 / 视频文件，免费，按原字节保存）。
-- `vault.wechat_message_list` 的 `category`：文档类取值是 `document`（0.5.4 文档写的 `documents` 会报 `100005`），新增 `audio` / `video`。
-- `fund.etf_pcf_components` 补码：A / H 同名而价格定不了的行，改用该行的 `pctChange` 与日 K 的收盘价 + 涨跌幅核对，能定的不再留 null。
-- **修复**（下载）：服务端文件名自带的扩展名原样保留（0.5.4 会把 `config.ini` 存成 `config.ini.txt`）；Python 3.13 上 `filename*` 解不出时改用普通 `filename`（0.5.4 存成 `<前缀>-<id>`）。
-
 ## 安装
 
 ```bash
@@ -76,7 +77,7 @@ export GANGTISE_SECRET_KEY=sk_xxx
 | `GANGTISE_ACCESS_KEY` / `GANGTISE_SECRET_KEY` | 账号凭证，SDK 用它们登录换取 token |
 | `GANGTISE_TOKEN` | 直接使用已有 token，优先于 AK/SK；失效时若同时配了 AK/SK 会自动重新登录 |
 | `GANGTISE_BASE_URL` | 接口地址，默认 `https://openapi.gangtise.com`。用明文 `http://` 且不是本机地址时告警一次（凭证会明文传输） |
-| `GANGTISE_PROXY` | 所在网络须经 HTTP 代理出网时设置，如 `http://proxy.example.com:8080`，带账号写成 `http://用户名:密码@主机:端口`（特殊字符按 URL 编码）。接口请求与文件下载都经它转发；只收 `http://` / `https://`，写法不对时在发请求前报 `ConfigError`，报错不显示取值 |
+| `GANGTISE_PROXY` | 所在网络须经 HTTP 代理出网时设置，如 `http://proxy.example.com:8080`，只写协议、主机与端口（不带路径，PAC 文件地址不是代理）；带账号写成 `http://用户名:密码@主机:端口`（特殊字符按 URL 编码，如 `@` 写成 `%40`、`%` 写成 `%25`），以令牌作用户名的代理只写用户名即可。接口请求与文件下载都经它转发；只收 `http://` / `https://`，写法不对（含带路径、查询串，或账号不是合法的 URL 编码）时在发请求前报 `ConfigError`，报错不显示取值 |
 | `GANGTISE_TIMEOUT_MS` | 单次请求的超时（整数毫秒，1000–3600000，默认 30000）。同步 AI 生成类接口与 `ai.stock_summary_list` 另有 120 秒下限，`tool.file_parse` 与 `vault.drive_upload` 两个上传接口为 300 秒 |
 | `GANGTISE_PAGE_CONCURRENCY` | 自动翻页与分片的并发数，默认 5，最大 32 |
 | `GANGTISE_VERBOSE` | 设为 `1` 时输出每个请求的耗时日志 |
@@ -174,7 +175,7 @@ asyncio.run(main())
 | `missingIds` / `unfetchedIds` / `unfetchedError` | 观点正文：部分 ID 没有正文 / 后面的批次失败，这些 ID 未取到，失败原因在 `unfetchedError` |
 | `failList` | 股票池、个股笔记与云盘的批量写操作：请求成功但其中部分条目失败（列表非空即标 `partial`） |
 
-另有一类告警只提示、不标 `partial`：SDK 只能从返回的形态推断、不能确证缺了什么，结果原样返回。例如序列首行晚于 `start_date`（上市较晚或超出账号可回溯窗口），美股三张报表跨多个财年时每种报告期只回了一年。
+另有一类告警只提示、不标 `partial`：SDK 只能从返回的形态推断、不能确证缺了什么，结果原样返回。例如序列首行晚于 `start_date`（上市较晚或超出账号可回溯窗口），财报 `period` 带 `latest` 时返回了所问年份 / 日期之外的报告期。
 
 ## 关于日期格式
 
@@ -225,7 +226,7 @@ except (GangtiseError, httpx.HTTPError) as e:
     print(type(e).__name__, e, *getattr(e, "__notes__", ()))
 ```
 
-请求没有送到接口时（连不上、连接超时、代理拒绝或不应答），httpx 异常上附一条中文说明该查什么，放在 `__notes__` 里：Python 3.11+ 未捕获时随 traceback 打印，自己捕获时要读 `e.__notes__`，如上面示例的最后一行（`str(e)` 里没有它；Python 3.10 没有这条说明）。没设代理时提示检查网络与 `GANGTISE_BASE_URL`，环境里设了 `HTTPS_PROXY` 这类变量时点名它；设了 `GANGTISE_PROXY` 时说明是连不上代理、代理要求认证、代理没有接通到接口地址、代理没有应答，还是该端口没有按 HTTP 代理应答。代理要求认证（407）时 `ApiError.hint` 写明怎么带账号；下载失败的这条说明写在 `DownloadError` 的消息里。
+请求没有送到接口时（连不上、连接超时、代理拒绝或不应答），httpx 异常上附一条中文说明该查什么，放在 `__notes__` 里：Python 3.11+ 未捕获时随 traceback 打印，自己捕获时要读 `e.__notes__`，如上面示例的最后一行（`str(e)` 里没有它；Python 3.10 没有这条说明）。没设代理时提示检查网络与 `GANGTISE_BASE_URL`，环境里设了 `HTTPS_PROXY` 这类变量时点名它；设了 `GANGTISE_PROXY` 时说明是连不上代理、代理要求认证、代理没有接通到接口地址（代理临时回 429 / 500 / 502 / 503 / 504 的，SDK 已自动重试过）、代理没有应答，还是该端口没有按 HTTP 代理应答。代理要求认证（407）时 `ApiError.hint` 写明怎么带账号、已带了账号时核对什么；下载失败的这条说明写在 `DownloadError` 的消息里。
 
 ## 示例
 

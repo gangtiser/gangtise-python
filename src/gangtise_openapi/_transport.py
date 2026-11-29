@@ -24,6 +24,8 @@ from gangtise_openapi._errors import (
     ApiError,
     connection_hint,
     failed_before_tunnel,
+    tunnel_refusal_status,
+    tunnel_retry_after,
 )
 from gangtise_openapi._logging import get_logger
 
@@ -308,7 +310,7 @@ def is_retryable_error(error: BaseException, policy: RetryPolicy = "default") ->
 
     "no-replay" (per-call billed endpoints): only 429 (rejected before
     processing) and connect-phase failures (request never sent, a proxy tunnel that was
-    dropped before it opened included) retry —
+    dropped before it opened, or refused with 429 / 5xx, included) retry —
     5xx / response timeouts / 999999 fail fast so a request the server may have
     executed is never re-billed. The client-level token self-heal sits outside
     this loop and is unaffected. "no-999999" (EDE): the no-data code 999999 is
@@ -331,9 +333,13 @@ def is_retryable_error(error: BaseException, policy: RetryPolicy = "default") ->
         # or answered with something other than HTTP: sent again under any policy, like a
         # connection never made (TS v0.53.0). Left unanswered for the whole timeout: not
         # sent again, as that only waits as long again (the CLI caps the tunnel at 10 s;
-        # httpcore gives it the request's own timeout, up to 300 s here). A tunnel the proxy
-        # refused (httpx.ProxyError, a 407) keeps the usual rule: not retried.
+        # httpcore gives it the request's own timeout, up to 300 s here).
         return not isinstance(error, httpx.ReadTimeout)
+    if isinstance(error, httpx.ProxyError):
+        # The proxy answered the tunnel request with a refusal, so nothing has gone to the
+        # API: one that says "later" (throttled, or the proxy itself failing) is sent again
+        # under any policy; 407, 403 and the rest end the request (TS v0.53.1).
+        return tunnel_refusal_status(error) in RETRYABLE_HTTP_STATUS
     if policy == "no-replay":
         return isinstance(error, _CONNECT_PHASE_EXC)
     return isinstance(error, _RETRYABLE_HTTPX_EXC)
@@ -375,6 +381,9 @@ def _retry_delay(error: BaseException, attempt: int) -> float:
     """Seconds to sleep before the next attempt: a server-sent Retry-After wins
     over exponential backoff (capped by RETRY_AFTER_CEILING_MS)."""
     retry_after = getattr(error, "retry_after_ms", None)
+    if retry_after is None and isinstance(error, httpx.ProxyError):
+        # A proxy that refused the tunnel with 429 / 503 may say when to come back (TS v0.53.1).
+        retry_after = parse_retry_after_ms(tunnel_retry_after(error), time.time())
     if isinstance(retry_after, (int, float)) and retry_after >= 0:
         return min(float(retry_after), RETRY_AFTER_CEILING_MS) / 1000.0
     return _backoff_delay(attempt)
@@ -435,11 +444,21 @@ def _build_request(
     *,
     token: str | None,
     query: dict[str, str | int] | None,
+    deadline_s: float | None = None,
 ) -> httpx.Request:
     headers: dict[str, str] = {"content-type": "application/json", "user-agent": USER_AGENT}
     if token is not None:
         headers["Authorization"] = normalize_token(token)
     timeout = _effective_timeout(http, endpoint)
+    if deadline_s is not None:
+        # A request bounded as a whole: no idle timeout may outlast what is left of it.
+        base = timeout or http.timeout
+        timeout = httpx.Timeout(
+            connect=_at_most(base.connect, deadline_s),
+            read=_at_most(base.read, deadline_s),
+            write=_at_most(base.write, deadline_s),
+            pool=_at_most(base.pool, deadline_s),
+        )
     extensions = {"timeout": timeout.as_dict()} if timeout is not None else None
     if isinstance(body, UploadFile):
         # httpx writes its own multipart content-type (with the boundary); leaving
@@ -462,6 +481,10 @@ def _build_request(
         content=None if endpoint.method == "GET" else json.dumps(body or {}).encode("utf8"),
         extensions=extensions,
     )
+
+
+def _at_most(seconds: float | None, cap: float) -> float:
+    return cap if seconds is None else min(seconds, cap)
 
 
 def _parse_body(raw: bytes, endpoint: EndpointDef) -> Any:
@@ -517,9 +540,12 @@ def _do_request(
     *,
     token: str | None,
     query: dict[str, str | int] | None,
+    deadline_s: float | None = None,
 ) -> tuple[int, Any, float | None]:
-    request = _build_request(http, endpoint, body, token=token, query=query)
+    request = _build_request(http, endpoint, body, token=token, query=query, deadline_s=deadline_s)
     limit = request_deadline_seconds(http, endpoint, transfer=isinstance(body, UploadFile))
+    if deadline_s is not None:
+        limit = min(limit, deadline_s)
     started = time.monotonic()
     # Sync httpx has no whole-request deadline: sending the body and waiting for the
     # headers stay bounded by the idle timeouts only, and the total is enforced from
@@ -549,15 +575,18 @@ def request_json(
     max_retries: int = 2,
     attempts: list[int] | None = None,
     proxied: bool = False,
+    deadline_s: float | None = None,
 ) -> Any:
     # ``attempts`` lets a caller that replays one logical request (the client's auth
     # recovery) share ONE transient-retry budget across those sends, as the CLI's
-    # withRetry does — otherwise each replay would start a fresh budget.
+    # withRetry does — otherwise each replay would start a fresh budget. ``deadline_s``
+    # bounds each send, its idle timeouts included (a best-effort follow-up that must not
+    # hold the caller up; with ``max_retries=0``, the request as a whole).
     budget = attempts if attempts is not None else [0]
     while True:
         try:
             status_code, parsed, retry_after_ms = _do_request(
-                http, endpoint, body, token=token, query=query
+                http, endpoint, body, token=token, query=query, deadline_s=deadline_s
             )
             if status_code >= 400:
                 if is_envelope(parsed):

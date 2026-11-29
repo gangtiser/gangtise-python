@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import time
 import types
 
+import anyio
 import httpx
 import pandas as pd
 import pytest
@@ -11,7 +13,7 @@ import respx
 
 from gangtise_openapi._client import AsyncGangtiseClient
 from gangtise_openapi._config import Config
-from gangtise_openapi._errors import ValidationError
+from gangtise_openapi._errors import ApiError, ValidationError
 from gangtise_openapi.domains import fundamental as fundamental_module
 from gangtise_openapi.domains.fundamental import AsyncFundamental
 
@@ -252,12 +254,17 @@ async def test_async_cash_flow_body(tmp_path):
                 start_date="2024-01-01",
                 end_date="2025-12-31",
             )
-        body = _last_body(route)
-    assert body == {
+        bodies = [json.loads(call.request.content) for call in route.calls]
+    assert bodies[0] == {
         "securityCode": "000001.SZ",
         "startDate": "2024-01-01",
         "endDate": "2025-12-31",
     }
+    # The first report ends after start_date: that day alone is asked once more (the
+    # history window check); it answered, so nothing is said.
+    assert bodies[1:] == [
+        {"securityCode": "000001.SZ", "startDate": "2024-01-01", "endDate": "2024-01-01"}
+    ]
     assert list(df.columns) == ["securityCode", "endDate", "operatingCashFlow"]
     assert df.iloc[0]["operatingCashFlow"] == 200.0
 
@@ -644,39 +651,200 @@ async def test_async_earning_forecast_costly_range_needs_confirm(tmp_path):
     assert "confirm" not in body
 
 
-# ─────────────── US statements: one fiscal year per request (TS v0.52.2) ───────────────
+# ─────────────── statement notes (TS v0.54.0) ───────────────
+
+_INCOME = "/application/open-fundamental/financial-report/income-statement/accumulated"
+_BEFORE = httpx.Response(200, json={"code": "110003", "status": False, "msg": "超出数据权限范围"})
 
 
-def _one_annual_report(year: str) -> httpx.Response:
-    return _matrix_response(
-        ["securityCode", "endDate", "fiscalYear", "period", "reportType"],
-        [["AAPL.O", "20240928", year, "年度报告", "合并报表"]],
+def _rows(*rows: tuple[str, str]) -> httpx.Response:
+    return httpx.Response(
+        200,
+        json={
+            "code": "000000",
+            "status": True,
+            "data": {"list": [{"endDate": d, "fiscalYear": y} for d, y in rows]},
+        },
     )
 
 
 @pytest.mark.anyio
-async def test_async_us_statement_spanning_years_with_one_year_back_warns(tmp_path):
+async def test_async_start_date_before_the_window_is_asked_and_said(tmp_path):
     with respx.mock(base_url="https://api.test", assert_all_called=True) as router:
-        router.post("/application/open-fundamental/financial-report/cash-flow-statement/us").mock(
-            return_value=_one_annual_report("2024")
-        )
+        route = router.post(_INCOME).mock(side_effect=[_rows(("20160331", "2016")), _BEFORE])
         async with AsyncGangtiseClient(_config=_cfg(tmp_path)) as client:
-            with pytest.warns(UserWarning, match="came back for one fiscal year only") as record:
-                df = await AsyncFundamental(client).cash_flow_us(
-                    security_code="AAPL.O", fiscal_year=[2024, 2025], period="annual"
+            with pytest.warns(UserWarning, match="start_date 2015-01-01 lies before") as record:
+                await AsyncFundamental(client).income_statement(
+                    security_code="600519.SH", start_date="2015-01-01", end_date="2016-12-31"
                 )
-    assert len(df) == 1
     assert record[0].filename == __file__
+    assert json.loads(route.calls[1].request.content) == {
+        "securityCode": "600519.SH",
+        "startDate": "2015-01-01",
+        "endDate": "2015-01-01",
+    }
 
 
 @pytest.mark.anyio
-async def test_async_us_statement_single_year_is_quiet(tmp_path):
+async def test_async_years_before_the_window_are_said(tmp_path):
     with respx.mock(base_url="https://api.test", assert_all_called=True) as router:
-        router.post("/application/open-fundamental/financial-report/cash-flow-statement/us").mock(
-            return_value=_one_annual_report("2024")
+        route = router.post(_INCOME).mock(side_effect=[_rows(("20161231", "2016")), _BEFORE])
+        async with AsyncGangtiseClient(_config=_cfg(tmp_path)) as client:
+            with pytest.warns(UserWarning, match="fiscal_year 2014, 2015 lie before"):
+                await AsyncFundamental(client).income_statement(
+                    security_code="600519.SH", fiscal_year=[2014, 2015, 2016]
+                )
+    assert json.loads(route.calls[1].request.content)["fiscalYear"] == ["2015"]
+
+
+@pytest.mark.anyio
+async def test_async_a_follow_up_that_tells_nothing_is_sent_once(tmp_path, recwarn):
+    with respx.mock(base_url="https://api.test", assert_all_called=True) as router:
+        route = router.post(_INCOME).mock(
+            side_effect=[
+                _rows(("20160331", "2016")),
+                httpx.Response(429, json={"code": "429", "msg": "too many"}),
+            ]
         )
         async with AsyncGangtiseClient(_config=_cfg(tmp_path)) as client:
-            out = await AsyncFundamental(client).cash_flow_us(
-                security_code="AAPL.O", fiscal_year=2024, period="annual", raw=True
+            await AsyncFundamental(client).income_statement(
+                security_code="600519.SH", start_date="2015-01-01"
             )
-    assert out["list"][0][2] == "2024"
+    assert route.call_count == 2
+    assert not [w for w in recwarn if issubclass(w.category, UserWarning)]
+
+
+@pytest.mark.anyio
+async def test_async_latest_outside_is_said(tmp_path):
+    with respx.mock(base_url="https://api.test", assert_all_called=True) as router:
+        router.post("/application/open-fundamental/capital-structure/top-holders").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "code": "000000",
+                    "status": True,
+                    "data": {
+                        "list": [{"reportPeriod": "2026-09-30"}, {"reportPeriod": "2020-12-31"}]
+                    },
+                },
+            )
+        )
+        async with AsyncGangtiseClient(_config=_cfg(tmp_path)) as client:
+            with pytest.warns(UserWarning, match="ending 2026-09-30 lies outside fiscal_year 2020"):
+                await AsyncFundamental(client).top_holders(
+                    security_code="600519.SH",
+                    holder_type="top10",
+                    fiscal_year=2020,
+                    period=["annual", "latest"],
+                )
+
+
+@pytest.mark.anyio
+async def test_async_window_checks_wait_no_longer_than_their_budget(tmp_path, recwarn, monkeypatch):
+    """One deadline over the token and the request together: a slow token read leaves
+    the request only what is left of it."""
+    monkeypatch.setattr(fundamental_module, "_WINDOW_CHECK_SECONDS", 0.2)
+
+    async def slow(request: httpx.Request) -> httpx.Response:
+        await anyio.sleep(0.15)
+        return _BEFORE
+
+    with respx.mock(base_url="https://api.test", assert_all_called=True) as router:
+        router.post(_INCOME).mock(side_effect=[_rows(("20160331", "2016")), slow])
+        async with AsyncGangtiseClient(_config=_cfg(tmp_path)) as client:
+            token_at_hand = client._token_at_hand
+
+            async def slow_token() -> str:
+                await anyio.sleep(0.1)
+                return await token_at_hand()
+
+            monkeypatch.setattr(client, "_token_at_hand", slow_token)
+            started = time.monotonic()
+            await AsyncFundamental(client).income_statement(
+                security_code="600519.SH", start_date="2015-01-01"
+            )
+            elapsed = time.monotonic() - started
+    assert elapsed < 0.5
+    # 0.1 s for the token and 0.15 s for the answer overrun 0.2 s: nothing is said.
+    assert not [w for w in recwarn if issubclass(w.category, UserWarning)]
+
+
+@pytest.mark.anyio
+async def test_async_a_slow_token_cache_read_is_abandoned_at_the_deadline(tmp_path, monkeypatch):
+    def slow_read(path):
+        time.sleep(0.3)
+        return None
+
+    monkeypatch.setattr("gangtise_openapi._client.read_token_cache", slow_read)
+    cfg = Config(
+        base_url="https://api.test",
+        access_key="ak",
+        secret_key="sk",
+        token_cache_path=tmp_path / "tok.json",
+        title_cache_path=tmp_path / "title.json",
+    )
+    async with AsyncGangtiseClient(_config=cfg) as client:
+        started = time.monotonic()
+        with pytest.raises(TimeoutError):
+            await client._call_once(
+                "fundamental.income-statement", {"securityCode": "x"}, seconds=0.1
+            )
+        assert time.monotonic() - started < 0.25
+
+
+@pytest.mark.anyio
+async def test_async_a_refusal_that_arrives_past_the_deadline_tells_nothing(
+    tmp_path, recwarn, monkeypatch
+):
+    monkeypatch.setattr(fundamental_module, "_WINDOW_CHECK_SECONDS", 0.1)
+    with respx.mock(base_url="https://api.test", assert_all_called=True) as router:
+        router.post(_INCOME).mock(return_value=_rows(("20160331", "2016")))
+        async with AsyncGangtiseClient(_config=_cfg(tmp_path)) as client:
+
+            async def late(*args, **kwargs):
+                await anyio.sleep(0.2)
+                raise ApiError("超出数据权限范围", code="110003")
+
+            monkeypatch.setattr(client, "_call_once", late)
+            await AsyncFundamental(client).income_statement(
+                security_code="600519.SH", start_date="2015-01-01"
+            )
+    assert not [w for w in recwarn if issubclass(w.category, UserWarning)]
+
+
+@pytest.mark.anyio
+async def test_async_a_follow_up_takes_the_token_at_hand_and_never_logs_in(tmp_path):
+    cfg = Config(
+        base_url="https://api.test",
+        access_key="ak",
+        secret_key="sk",
+        token_cache_path=tmp_path / "tok.json",
+        title_cache_path=tmp_path / "title.json",
+    )
+    with respx.mock(base_url="https://api.test", assert_all_called=False) as router:
+        login = router.post("/application/auth/oauth/open/loginV2")
+        route = router.post(_INCOME)
+        async with AsyncGangtiseClient(_config=cfg) as client:
+            with pytest.raises(ApiError, match="No unexpired token at hand"):
+                await client._call_once(
+                    "fundamental.income-statement", {"securityCode": "x"}, seconds=1
+                )
+    assert login.call_count == 0 and route.call_count == 0
+
+
+@pytest.mark.anyio
+async def test_async_a_follow_up_refused_for_its_token_is_not_healed(tmp_path, recwarn):
+    with respx.mock(base_url="https://api.test", assert_all_called=False) as router:
+        login = router.post("/application/auth/oauth/open/loginV2")
+        route = router.post(_INCOME).mock(
+            side_effect=[
+                _rows(("20160331", "2016")),
+                httpx.Response(200, json={"code": "999002", "status": False, "msg": "token 失效"}),
+            ]
+        )
+        async with AsyncGangtiseClient(_config=_cfg(tmp_path)) as client:
+            await AsyncFundamental(client).income_statement(
+                security_code="600519.SH", start_date="2015-01-01"
+            )
+    assert route.call_count == 2 and login.call_count == 0
+    assert not [w for w in recwarn if issubclass(w.category, UserWarning)]

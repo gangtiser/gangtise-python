@@ -45,9 +45,12 @@ async def _do_request(
     *,
     token: str | None,
     query: dict[str, str | int] | None,
+    deadline_s: float | None = None,
 ) -> tuple[int, Any, float | None]:
-    request = _build_request(http, endpoint, body, token=token, query=query)
+    request = _build_request(http, endpoint, body, token=token, query=query, deadline_s=deadline_s)
     limit = request_deadline_seconds(http, endpoint, transfer=isinstance(body, UploadFile))
+    if deadline_s is not None:
+        limit = min(limit, deadline_s)
     started = time.monotonic()
     chunks: list[bytes] = []
     try:
@@ -82,15 +85,17 @@ async def request_json_async(
     max_retries: int = 2,
     attempts: list[int] | None = None,
     proxied: bool = False,
+    deadline_s: float | None = None,
 ) -> Any:
     # ``attempts`` lets a caller that replays one logical request (the client's auth
     # recovery) share ONE transient-retry budget across those sends, as the CLI's
-    # withRetry does — otherwise each replay would start a fresh budget.
+    # withRetry does — otherwise each replay would start a fresh budget. ``deadline_s``:
+    # see request_json.
     budget = attempts if attempts is not None else [0]
     while True:
         try:
             status_code, parsed, retry_after_ms = await _do_request(
-                http, endpoint, body, token=token, query=query
+                http, endpoint, body, token=token, query=query, deadline_s=deadline_s
             )
             if status_code >= 400:
                 if is_envelope(parsed):

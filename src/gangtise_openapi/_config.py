@@ -6,7 +6,7 @@ import re
 import warnings
 from dataclasses import dataclass, field
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import unquote_to_bytes, urlsplit
 
 import httpx
 
@@ -146,6 +146,35 @@ def resolve_proxy_url() -> str | None:
         raise ConfigError(
             "GANGTISE_PROXY is not an http(s) proxy URL: expected http://host:port (with "
             "credentials: http://user:password@host:port). Its value is not shown, as it "
+            "may hold a password."
+        )
+    # httpx keeps the scheme, host and port of a proxy URL and drops the rest, so a path
+    # (a PAC file's address), query or fragment would quietly send everything to that host
+    # as if it were the proxy (TS v0.53.1).
+    # An empty "?" or "#" holds nothing and passes, as in the CLI (URL.search / URL.hash).
+    if url.path != "/" or url.query or url.fragment:
+        raise ConfigError(
+            "GANGTISE_PROXY must hold only the scheme, host and port of an HTTP proxy "
+            "(http://host:port), with no path, query or fragment; a PAC file address is not "
+            "a proxy. Its value is not shown, as it may hold a password."
+        )
+    # httpx sends a bare % in the credentials as it is, where the user most likely meant an
+    # escape (a password holding %): refused, as the CLI does.
+    # Cut out by hand: urlsplit refuses some non-ASCII credentials with a ValueError whose
+    # message quotes the whole authority, password included.
+    authority = re.split(r"[/?#]", raw.partition("://")[2], maxsplit=1)[0]
+    userinfo = authority.rpartition("@")[0]
+    encoded = re.search(r"%(?![0-9A-Fa-f]{2})", userinfo) is None
+    if encoded:
+        try:
+            unquote_to_bytes(userinfo).decode("utf-8")
+        except UnicodeDecodeError:
+            encoded = False
+    # Raised outside the handler: the decode error, kept as its context, quotes the password.
+    if not encoded:
+        raise ConfigError(
+            "The user name or password in GANGTISE_PROXY is not valid URL encoding: write a "
+            "literal % as %25, @ as %40, : as %3A and / as %2F. Its value is not shown, as it "
             "may hold a password."
         )
     return raw

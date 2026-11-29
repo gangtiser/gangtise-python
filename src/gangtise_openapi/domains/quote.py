@@ -939,7 +939,9 @@ class Quote:
         时发 warning（也可能只是上市或复牌较晚），不标 partial。
 
         ETF 有复权因子（adjustFactor），volume 单位是「份」；全球指数的 amount 为 null，
-        tradeDate 是交易所当地时间。
+        tradeDate 是交易所当地时间。停牌期间个股每个交易日照常有一行：close 沿用停牌前的
+        收盘价、preClose 等于 close、pctChange / volume / amount 为 0——判断停牌看 volume，
+        不看有没有这一行。
         """
         return self._day_kline(
             "quote.day-kline",
@@ -1218,6 +1220,9 @@ class Quote:
         （SDK 会标 partial + missingFields 并 warn），换手率改走 EDE 指标 qte_turn。
         美股 amount 为 null；全球指数的 volume / amount / amplitude 均为 null，
         tradeDate / tradeTime 是交易所当地时间。
+        ⚠️ 停牌证券多数返回停牌前的价格（latestPrice 等于 preClose），也有 latestPrice 与
+        preClose 都为 0 的（见于 tradeStatus 为「停牌暂停交易」的 A 股）——按 0 算涨跌或市值会
+        得到错数，停牌前的价格用 day_kline 的 close。
         """
         # Realtime takes the same keywords as day-kline but never shards (one
         # snapshot per security), so it only needs the alone-and-known check.
@@ -1350,7 +1355,9 @@ class AsyncQuote:
         时发 warning（也可能只是上市或复牌较晚），不标 partial。
 
         ETF 有复权因子（adjustFactor），volume 单位是「份」；全球指数的 amount 为 null，
-        tradeDate 是交易所当地时间。
+        tradeDate 是交易所当地时间。停牌期间个股每个交易日照常有一行：close 沿用停牌前的
+        收盘价、preClose 等于 close、pctChange / volume / amount 为 0——判断停牌看 volume，
+        不看有没有这一行。
         """
         return await self._day_kline(
             "quote.day-kline",
@@ -1633,6 +1640,9 @@ class AsyncQuote:
         （SDK 会标 partial + missingFields 并 warn），换手率改走 EDE 指标 qte_turn。
         美股 amount 为 null；全球指数的 volume / amount / amplitude 均为 null，
         tradeDate / tradeTime 是交易所当地时间。
+        ⚠️ 停牌证券多数返回停牌前的价格（latestPrice 等于 preClose），也有 latestPrice 与
+        preClose 都为 0 的（见于 tradeStatus 为「停牌暂停交易」的 A 股）——按 0 算涨跌或市值会
+        得到错数，停牌前的价格用 day_kline 的 close。
         """
         # Realtime takes the same keywords as day-kline but never shards (one
         # snapshot per security), so it only needs the alone-and-known check.

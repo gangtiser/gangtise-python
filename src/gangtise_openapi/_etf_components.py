@@ -1,48 +1,55 @@
 """``fund.etf_pcf_components``: the API answers each component's name but not its
-code, so the SDK fills ``componentCode`` in from the name. Ported from the TS CLI's
-``core/etfComponents.ts`` (v0.52.0). A row that already carries a code keeps it,
-which makes this a no-op once the API returns codes again — then remove the module.
+code, so the SDK fills ``componentCode`` in from the name. A faithful port of the TS
+CLI's ``core/etfComponents.ts`` (v0.54.0): same rules, same outputs. A row that already
+carries a code keeps it, which makes this a no-op once the API returns codes again —
+then remove the module.
 
 A name is looked up — in the whole-market securities list, fetched once per call,
-else with ``reference.securities-search`` — and the candidates are checked against
-the row's ``close``, a recent daily close of the component's own listing (CLI probe
-on 14 ETFs — A share, Hong Kong, US, A+H, bond, gold): first against the realtime
-quote's latest price and previous close, then, for rows the quote does not settle,
-against the closes of the day the list's prices in that listing's market belong to
-(:func:`_list_dates`). The price tells apart the A and H listings of one company,
-which an A+H ETF lists as two rows under the same name. Where the candidates span
-markets, a quote that agrees counts only once the other market's listing is ruled out
-by its recent closes: a list whose prices lag the quote can equal the other listing's
-quote by chance. A row the price leaves between listings (that, or a tie across markets)
-is settled by its own ``pctChange``: the listing with a day carrying both the row's close
-and that change. Where no price decides (an ex-dividend day, a suspension, a bond with
-no quote), an exact name match stands only in an ETF known to trade in one market —
-the ETF's own exchange breaking a tie within it. That is not known while any row
-without a code could be in two markets (an A/H name, or a Hong Kong listing whose name
-starts with the row's), or a name's lookup failed; then, as in an ETF holding several
-markets, the rows the prices did not settle stay null. Every one of these steps rules a
-listing out only on what its daily bars show: bars that do not reach the day in question
-(a quote a day ahead of them, bars that begin after the row's day) rule nothing out.
+else with ``reference.securities-search`` — and every listing it can stand for is
+weighed against the row's ``close``, a recent daily close of the component's own
+listing (CLI probe on 14 ETFs — A share, Hong Kong, US, A+H, bond, gold). One rule
+(:meth:`_Fill._view`) says what is known of a listing on the days the row's price could
+be from: its daily closes, by date, and after them the quote's latest price and
+previous close. A listing is ruled out only where those show every recent session and
+none is at the row's close; a session nothing shows keeps it open. One place
+(:meth:`_Fill._decide`) settles a row, on one listing only: by price, when the one
+listing still open is seen at the close on an identified day — which tells apart the A
+and H listings of one company, two rows under one name in an A+H ETF; else by the row's
+own ``pctChange``, when one listing carries the close and that change on one day and
+every other open listing is seen at the close only with another change. Two listings
+the evidence cannot tell apart leave the row null. A placed row takes its listing out
+of the others' reach, and the rows are weighed again until nothing moves; a listing two
+rows pick goes to neither, so row order does not matter.
 
-One deliberate difference from the CLI (v0.52.0): a price that agrees with listings in
-two markets first drops the listings other rows have taken (:meth:`_Fill._eliminate`,
-repeated with the change check until nothing moves), and what that settles counts as
-evidence of the ETF's market.
+Where no price is left to choose (a bond, a listing the quote does not know), an exact
+name match stands in an ETF known to trade in one market: for the one priced listing
+still open, or among unpriced ones — the ETF's own exchange breaking a tie between two
+listings of one bond. With several priced listings still open the name chooses none.
+The ETF's market is not known while any row still open could be in two markets (an A/H
+name, or a Hong Kong listing whose name starts with the row's), or a name's lookup
+failed; then, as in an ETF holding several markets, the rows the prices did not settle
+stay null. A failed quote or daily-close request shows nothing: the listings it was for
+stay open.
+
+Known limits, shared with the CLI: in edge cases — day bars that lag or miss a day, odd
+records, listings that share a name — a wrong code can still be filled.
 
 Every extra request is free (securities lists, search, realtime quote, day kline).
-The matching itself lives in :class:`_Fill`; the sync and async drivers only send
-the requests. Nothing here raises: the component list was fetched (and billed)
-already, and is returned whatever the lookups do.
+The matching itself lives in :class:`_Fill`; the sync and async drivers only send the
+requests. Nothing here raises: the component list was fetched (and billed) already, and
+is returned whatever the lookups do. Where JavaScript lets a bad value through a
+comparison (``null``, a string, ``NaN``), the port gives the same outcome without
+raising.
 """
 
 from __future__ import annotations
 
 import bisect
 import datetime as dt
-import enum
 import re
 import threading
 import warnings
+from collections import Counter
 from collections.abc import Awaitable, Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
@@ -50,7 +57,6 @@ from typing import TYPE_CHECKING, Any, TypeVar
 
 import anyio
 
-from gangtise_openapi._errors import ApiError
 from gangtise_openapi._normalize import normalize_rows
 
 if TYPE_CHECKING:
@@ -60,10 +66,10 @@ _T = TypeVar("_T")
 _R = TypeVar("_R")
 _Row = dict[str, Any]
 _Listing = tuple[str, str]
-_Prices = dict[str, list[float]]
 # A daily bar: date, close, and that day's change in percent when the previous close is
-# known.
-_Bar = tuple[str, float] | tuple[str, float, float]
+# known. Lookups other than the client's (test doubles) may hand over any values; they
+# are compared the way the CLI compares them.
+_Bar = tuple[Any, ...]
 _History = dict[str, list[_Bar]]
 _ISO_DAY = re.compile(r"\d{4}-\d{2}-\d{2}", re.ASCII)
 
@@ -86,12 +92,18 @@ _QUOTE_BATCH = 500
 # Daily closes are fetched for this many calendar days back: a component list's
 # prices lag its trade date (before the open, a day's list carried the A shares'
 # closes of two trading days earlier and the Hong Kong rows' of the day before; later
-# in a day they move up a day), and the window also spans a long weekend.
-_CLOSES_WINDOW_DAYS = 10
+# in a day they move up a day), and after a week-long holiday the window still has to
+# hold ``_SESSIONS`` sessions.
+_CLOSES_WINDOW_DAYS = 20
 # Codes per daily-close request: the window's trading days times this stays under
 # the 10000-row cap of a day-kline request.
-_CLOSES_BATCH = 1000
+_CLOSES_BATCH = 600
 _CLOSES_LIMIT = 10_000
+# Sessions back a list price can be from: lists have been seen carrying closes two
+# sessions before their trade date (before the open). A listing is ruled out only when
+# its bars hold at least this many sessions, none at the row's close, and the quote
+# shows the sessions after them.
+_SESSIONS = 4
 # The whole-market sectors of reference.sector-constituents — 全部A股, 全部港股,
 # 全部美股: one request each instead of one search per component name.
 _MARKET_SECTORS = ("1000000002", "1000002615", "1000002618")
@@ -99,6 +111,8 @@ _US_TICKER = re.compile(r"[A-Z][A-Z0-9]{0,6}", re.ASCII)
 _SEARCH_TOP = 10
 _SHOWN_UNRESOLVED = 20
 _BEIJING = dt.timezone(dt.timedelta(hours=8))
+# The vote a quote's day casts where the bars do not show it (:meth:`_Fill._list_days`).
+_UNSEEN = object()
 
 
 @dataclass(frozen=True)
@@ -123,30 +137,56 @@ class _Quote:
 class _Etf:
     """``market``: set only when everything known about this ETF's components points
     to one market; ``None`` for an ETF that holds several (an A+H ETF), or before
-    that is known. ``days``: the day its list prices belong to per market, where its
-    rows show one (:func:`_list_dates`)."""
+    that is known. ``contested``: the listings two rows picked at the last placing
+    (:meth:`_Fill._place_alone`)."""
 
     exchange: str
     market: str | None = None
     used: set[str] = field(default_factory=set)
-    days: dict[str, str] = field(default_factory=dict)
+    contested: set[str] = field(default_factory=set)
 
 
-class _Open(enum.Enum):
-    """What :func:`_by_price` answers when the price settles nothing (``None`` is a
-    settled answer: the row stays null)."""
+@dataclass(frozen=True)
+class _Fit:
+    """A day the listing is seen at the row's close, with that day's change where known.
+    ``sure``: an identified day — the list's day, or one of the quote's two sessions —
+    rather than any of the listing's recent sessions."""
 
-    OPEN = enum.auto()
+    change: Any
+    sure: bool
+
+
+@dataclass(frozen=True)
+class _View:
+    """What is known of one listing against one row: the days it is seen at the row's
+    close, and ``open`` — a day the row's price could be from that nothing covers."""
+
+    fits: tuple[_Fit, ...]
+    open: bool
 
 
 def _number(value: Any) -> float | None:
+    """A JavaScript ``typeof value === "number"``: an int or float (NaN included), not a
+    bool."""
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
     return float(value)
 
 
-def _agrees(close: float, price: float) -> bool:
-    return price > 0 and abs(close - price) / price <= _PRICE_TOLERANCE
+def _agrees(close: float, price: Any) -> bool:
+    """``price > 0 && |close - price| / price <= tolerance``. A price that is not a
+    number fails it, as ``null`` or a non-numeric string does in JavaScript."""
+    value = _number(price)
+    return value is not None and value > 0 and abs(close - value) / value <= _PRICE_TOLERANCE
+
+
+def _change(bar: _Bar) -> Any:
+    return bar[2] if len(bar) > 2 else None
+
+
+def _change_fits(change: Any, row_change: float) -> bool:
+    value = _number(change)
+    return value is not None and abs(value - row_change) <= _CHANGE_TOLERANCE
 
 
 def _weekday_before(day: str) -> str:
@@ -211,134 +251,45 @@ def _by_ticker(rows: Any, key: str) -> list[_Candidate]:
     return [c for c in _to_candidates(rows) if _ticker(c.code) == key]
 
 
+def _with_suffixed(exact: list[_Candidate], by_suffix: list[_Candidate]) -> list[_Candidate]:
+    """Both suffix searches can find the same listing: one candidate, not a tie with
+    itself."""
+    out = list(exact)
+    for c in by_suffix:
+        if not any(e.code == c.code for e in out):
+            out.append(c)
+    return out
+
+
 def _with_prefixes(found: list[_Candidate], exact: list[_Candidate], key: str) -> list[_Candidate]:
     """The listings a component name can stand for: exact name (or ticker) matches,
     and names that only start with it — the exchange truncates long names ("比亚迪电"),
     and a Hong Kong listing can carry a longer name than the A share ("中国石油" /
-    "中国石油股份"). A prefix match needs its price to agree (see :func:`_by_price` /
-    :func:`_by_name`). A listing is one candidate however many searches find it (the
-    ``.O`` and the ``.N`` search can both answer TRI.O): counted twice, it would tie
-    with itself and leave the row null."""
+    "中国石油股份"). A prefix match never stands on its name alone."""
     name = _base(key)
-    listed: dict[str, _Candidate] = {}
-    for c in exact:
-        listed.setdefault(c.code, c)
-    if len(name) >= 2:
-        for c in found:
-            if c.code not in listed and _base(c.name).startswith(name):
-                listed[c.code] = replace(c, prefix=True)
-    return list(listed.values())
+    prefix = (
+        [c for c in found if not any(c is e for e in exact) and _base(c.name).startswith(name)]
+        if len(name) >= 2
+        else []
+    )
+    return [*exact, *(replace(c, prefix=True) for c in prefix)]
 
 
 def _narrow(candidates: list[_Candidate], etf: _Etf) -> str | None:
-    """Among several that fit equally. A tie across markets (the A and the H listing
-    of one name) is broken only for an ETF whose components all trade in one market;
-    in an ETF that holds more than one, the name cannot say which listing a row is,
-    and the row stays null. A tie within one market (a bond on two exchanges) goes to
-    the ETF's own exchange."""
-    left = candidates
-    if len({_market(c.code) for c in left}) > 1:
-        if not etf.market:
-            return None
-        left = [c for c in left if _market(c.code) == etf.market]
-    if len(left) > 1:
-        same = [c for c in left if _exchange(c.code) == etf.exchange]
-        if same:
-            left = same
+    """Among exact names in the ETF's one market: the one listing, or — a bond listed
+    on two exchanges — the one on the ETF's own exchange."""
+    same = [c for c in candidates if _exchange(c.code) == etf.exchange]
+    left = same if len(candidates) > 1 and same else candidates
     return left[0].code if len(left) == 1 else None
-
-
-def _by_price(
-    row: _Row,
-    candidates: list[_Candidate],
-    prices: _Prices,
-    etf: _Etf,
-    unchecked: Callable[[_Candidate], bool],
-) -> list[_Candidate] | _Open:
-    """The listings whose price agrees with the row's close: exact matches first, then
-    prefix matches (:meth:`_Fill._settle` picks among them). ``OPEN`` when none
-    agrees — and when a listing of the tier has no price to check (none, or 0 while
-    suspended) and ``unchecked`` says it could still be the row: a match beside it
-    settles nothing."""
-    close = _number(row.get("close"))
-    if close is None:
-        return _Open.OPEN
-    left = [c for c in candidates if c.code not in etf.used]
-    for tier in ([c for c in left if not c.prefix], [c for c in left if c.prefix]):
-        if any(not any(p > 0 for p in prices.get(c.code, ())) and unchecked(c) for c in tier):
-            return _Open.OPEN
-        matched = [c for c in tier if any(_agrees(close, p) for p in prices.get(c.code, ()))]
-        if matched:
-            return matched
-    return _Open.OPEN
-
-
-def _by_name(candidates: list[_Candidate], etf: _Etf) -> str | None:
-    """No price agrees — an ex-dividend day moves the previous close off the listed
-    one, a suspension quotes 0, a bond has no quote, a quote request failed. In an ETF
-    that trades in one market, an exact name match in that market stands. In one that
-    holds several, nothing does: a quote that disagrees does not rule a listing out
-    (ex-dividend, suspended), and a missing one does not rule it in. A prefix match
-    never stands on its name alone."""
-    if not etf.market:
-        return None
-    pool = [
-        c
-        for c in candidates
-        if not c.prefix and c.code not in etf.used and _market(c.code) == etf.market
-    ]
-    return _narrow(pool, etf) if pool else None
 
 
 def _rejects_a_code(error: Exception) -> bool:
     """One code the quote does not know fails its whole batch with 120001."""
-    return isinstance(error, ApiError) and error.code == "120001"
+    return getattr(error, "code", None) == "120001"
 
 
 def _in_batches(codes: list[str], size: int) -> list[list[str]]:
     return [codes[i : i + size] for i in range(0, len(codes), size)]
-
-
-def _list_dates(
-    rows: list[_Row], candidates: dict[str, list[_Candidate]], history: _History
-) -> dict[str, str]:
-    """The trading day this ETF's list prices are the closes of, per market — one
-    list can carry its A shares' closes of one day and its H shares' of another: the
-    day on which the most rows with a single exact listing in that market equal that
-    listing's close. A market gets none unless at least two rows agree on one day and
-    no other day ties with it."""
-    votes: dict[str, dict[str, int]] = {}
-    for row in rows:
-        close = _number(row.get("close"))
-        if close is None:
-            continue
-        exact = [c for c in candidates.get(row["componentName"], []) if not c.prefix]
-        if len(exact) != 1:
-            continue
-        tally = votes.setdefault(_market(exact[0].code), {})
-        for date, day_close, *_ in history.get(exact[0].code, []):
-            if _agrees(close, day_close):
-                tally[date] = tally.get(date, 0) + 1
-    dates: dict[str, str] = {}
-    for where, tally in votes.items():
-        ranked = sorted(tally.items(), key=lambda item: -item[1])
-        if ranked and ranked[0][1] >= 2 and (len(ranked) < 2 or ranked[1][1] != ranked[0][1]):
-            dates[where] = ranked[0][0]
-    return dates
-
-
-def _closes_on(dates: dict[str, str], history: _History) -> _Prices:
-    """Each code's close on its market's date, or its last close before it (a market
-    closed that day, or a suspension)."""
-    out: _Prices = {}
-    for code, series in history.items():
-        date = dates.get(_market(code))
-        if not date:
-            continue
-        before = [close for day, close, *_ in series if day <= date]
-        if before:
-            out[code] = [before[-1]]
-    return out
 
 
 def _carries_code(row: _Row) -> bool:
@@ -354,8 +305,20 @@ def _needs_code(row: Any) -> bool:
     )
 
 
+def _key(value: Any) -> Any:
+    """``value`` as a dict key, as a JavaScript Map keys it: by value where Python can
+    hash it, else by identity."""
+    try:
+        hash(value)
+    except TypeError:
+        return ("identity", id(value))
+    return value
+
+
 class _Fill:
-    """The matching, step by step; the drivers feed it the lookups' answers."""
+    """The matching, step by step; the drivers feed it the lookups' answers:
+    :meth:`take_candidates`, :meth:`place_by_quote`, then :meth:`settle` with the daily
+    closes of :meth:`closes_wanted` (none when it wants none)."""
 
     def __init__(self, rows: list[Any]) -> None:
         self.rows = rows
@@ -365,151 +328,256 @@ class _Fill:
         self.codes: dict[int, str | None] = {}
         # Names whose lookup failed: they may trade in any market.
         self.failed: set[str] = set()
-        # Rows a price narrowed to listings in more than one market, or to one whose
-        # other-market listing could not be ruled out: settled by elimination, by the row's
-        # change, or by the ETF's market (place_by_name).
-        self.tied: dict[int, list[_Candidate]] = {}
-        # Rows whose quote agrees with listings in one market while a listing in another
-        # could still be the row: checked against that listing's daily closes first.
-        self.unverified: dict[int, list[_Candidate]] = {}
-        # Daily closes of the candidates of rows the quote left open.
-        self.history: _History = {}
         self.quotes: dict[str, _Quote] = {}
-        self.etfs: list[tuple[list[_Row], _Etf]] = []
-        self.lagging: list[tuple[list[_Row], _Etf]] = []
+        self.history: _History = {}
+        # Each ETF's rows and context, by fundCode.
+        self.etfs: dict[Any, tuple[list[_Row], _Etf]] = {}
+        # Each ETF's list day per market (:meth:`_list_days`), by fundCode.
+        self.market_days: dict[Any, dict[str, str]] = {}
 
     def _of(self, row: _Row) -> list[_Candidate]:
         return self.candidates.get(row["componentName"], [])
 
     def _place(self, row: _Row, code: str | None, etf: _Etf) -> None:
         self.codes[id(row)] = code
-        self.tied.pop(id(row), None)
         if code:
             etf.used.add(code)
 
-    def _settle(self, row: _Row, matched: list[_Candidate], etf: _Etf) -> None:
-        """The listings the row's price agrees with. A tie across markets (an A share
-        and an H share at the same number) waits for :meth:`place_by_name`, where the
-        ETF's market can break it; any other outcome is final."""
-        if len({_market(c.code) for c in matched}) > 1:
-            self.tied[id(row)] = matched
-        else:
-            self._place(row, _narrow(matched, etf), etf)
+    def _place_alone(self, picks: dict[int, tuple[_Row, str]], etf: _Etf) -> bool:
+        """Places the listing picked for each row, but none that two rows picked: which
+        of them it is must not hang on which came first. Returns whether a row was
+        placed, and leaves the listings two rows picked in ``etf.contested``."""
+        taken = Counter(code for _, code in picks.values())
+        etf.contested = {code for code, count in taken.items() if count > 1}
+        placed = False
+        for row, code in picks.values():
+            if code not in etf.contested:
+                self._place(row, code, etf)
+                placed = True
+        return placed
 
-    def _unshown(self, close: float, c: _Candidate) -> bool:
-        """The quote puts the listing at ``close`` on a day its bars may not show: the
-        quote can run a day ahead of the daily bars. By date, not price — a close repeats.
-        The bars show the quote's day once they reach it, and the previous close's day once
-        they reach it or the weekday before it: no weekday lies between, so a bar there is
-        the previous trading day's (a holiday on that weekday leaves it unshown). A quote
-        without its day shows neither."""
+    def _quote_fits(self, close: float, c: _Candidate) -> bool:
         quote = self.quotes.get(c.code)
-        if quote is None:
-            return False
-        on_latest = quote.latest is not None and _agrees(close, quote.latest)
-        on_previous = quote.previous is not None and _agrees(close, quote.previous)
-        if not on_latest and not on_previous:
-            return False
-        if quote.date is None:
-            return True
-        days = [bar[0] for bar in self.history.get(c.code, [])]
-        reaches_quote = any(day >= quote.date for day in days)
-        reaches_previous = reaches_quote or _weekday_before(quote.date) in days
-        return (on_latest and not reaches_quote) or (on_previous and not reaches_previous)
+        return quote is not None and any(
+            _number(p) is not None and _agrees(close, p) for p in (quote.previous, quote.latest)
+        )
 
-    def _starts_late(self, row: _Row, c: _Candidate, etf: _Etf) -> bool:
-        """The listing's bars begin too late to say what it closed at on the row's day, or
-        there are none. The row's day is the list's day in the listing's own market where
-        the rows show it — never another market's: one list carries its markets' prices of
-        different days. Where the rows show none, any day another of the row's listings
-        closed at the row's close."""
-        series = self.history.get(c.code)
-        if not series:
-            return True
-        first = series[0][0]
-        day = etf.days.get(_market(c.code))
-        if day is not None:
-            return first > day
+    def _view(self, row: _Row, c: _Candidate) -> _View:
+        """The one rule of what is known of listing ``c`` on the days the row's price
+        could be from; every step that places a row or rules a listing out asks it.
+
+        Sessions are told apart by date, never by price — a close repeats. The bars show
+        every session from their first day to their last: a suspended listing carries a
+        bar too, its close repeated (CLI probe on every suspended A and Hong Kong
+        listing). After them the quote shows its own day (``latest``) and the session
+        before it (``previous``); the bars show that session when they reach the quote's
+        day and hold an earlier bar, or end on the weekday before the quote's day. A
+        holiday on that weekday leaves it unshown: the listing stays open.
+
+        ``fits`` holds every session the listing is seen at the row's close, and a
+        listing is ruled out only when the recent sessions are all shown (``covered``)
+        and none is at the close. A known list day says which fit is ``sure`` and
+        nothing else: it does not rule out a listing at the close on another recent
+        session — the rows of one market are not known to share a day, and a day taken
+        from few rows can be wrong."""
         close = _number(row.get("close"))
-        return close is not None and any(
-            o.code != c.code
-            and any(
-                day < first and _agrees(close, price)
-                for day, price, *_ in self.history.get(o.code, [])
-            )
-            for o in self._of(row)
+        assert close is not None
+        bars = self.history.get(c.code, [])
+        quote = self.quotes.get(c.code) or _Quote()
+        previous, latest, date = quote.previous, quote.latest, quote.date
+        on_latest = latest is not None and _agrees(close, latest)
+        on_previous = previous is not None and _agrees(close, previous)
+        last = bars[-1][0] if bars else None
+        shows_quote_day = date is not None and last is not None and last >= date
+        previous_bar: _Bar | None = None
+        if date is not None:
+            earlier = [bar for bar in bars if bar[0] < date]
+            previous_bar = earlier[-1] if earlier else None
+        shows_previous = previous_bar is not None and (
+            shows_quote_day or previous_bar[0] >= _weekday_before(date)  # type: ignore[arg-type]
         )
-
-    def _may_be(self, row: _Row, c: _Candidate, etf: _Etf) -> bool:
-        """One of the listing's recent closes agrees with the row's, by the premise that
-        a list price is such a close — or a day the bars do not cover: a price its quote
-        shows on a day they do not reach yet (:meth:`_unshown`), or a day before they begin
-        (:meth:`_starts_late`). A listing without daily closes cannot be ruled out either.
-        Every step that rules a listing out (a contested quote, a lagging list's day, the
-        change, the ETF's market and with it the name) asks this, so they share one rule of
-        what the bars cover."""
-        close = _number(row.get("close"))
-        series = self.history.get(c.code)
-        return (
-            close is None
-            or series is None
-            or any(_agrees(close, bar[1]) for bar in series)
-            or self._unshown(close, c)
-            or self._starts_late(row, c, etf)
+        # At the close on a session only the quote shows: its own day, or the one before.
+        on_quote_day = on_latest and not shows_quote_day
+        on_day_before = on_previous and not shows_previous
+        # The recent sessions are all shown: enough bars, and the quote taking over
+        # where they end.
+        covered = (
+            date is not None and (shows_quote_day or shows_previous) and len(bars) >= _SESSIONS
         )
-
-    def _contested(self, row: _Row, listed: list[_Candidate], etf: _Etf) -> bool:
-        """Some listing outside ``listed``'s markets that no other row took could still
-        be the row: quotable, and not ruled out by its recent closes."""
-        held = {_market(c.code) for c in listed}
-        return any(
-            _is_quotable(c)
-            and c.code not in etf.used
-            and _market(c.code) not in held
-            and self._may_be(row, c, etf)
-            for c in self._of(row)
-        )
-
-    def _by_change(self, row: _Row, etf: _Etf) -> str | None:
-        """The listing with a day carrying both the row's close and its ``pctChange``,
-        when exactly one market's listings do. Every listing the row could still be needs
-        daily bars, and another listing is ruled out by what its bars show, not by what
-        they lack: it stays open with a day at the row's close whose change is unknown (no
-        previous close), when its quote puts it at the row's close on a day its bars may not
-        show (:meth:`_unshown`), and when its bars begin after the row's day
-        (:meth:`_starts_late`). A change that fits none (an ex-dividend day can move the
-        previous close) decides nothing."""
-        close, change = _number(row.get("close")), _number(row.get("pctChange"))
-        if close is None or change is None:
-            return None
-        pool = [c for c in self._of(row) if c.code not in etf.used]
-        if not pool or not all(_is_quotable(c) and c.code in self.history for c in pool):
-            return None
-
-        def at_close(c: _Candidate) -> list[_Bar]:
-            return [bar for bar in self.history[c.code] if _agrees(close, bar[1])]
-
-        hit = [
-            c
-            for c in pool
-            if any(
-                len(bar) > 2 and abs(bar[2] - change) <= _CHANGE_TOLERANCE for bar in at_close(c)
-            )
+        at_close = [bar for bar in bars if _agrees(close, bar[1])]
+        day = self.market_days.get(_key(row.get("fundCode")), {}).get(_market(c.code))
+        if day is None:
+            quoted: set[str] = set()
+            if on_previous and shows_previous and previous_bar is not None:
+                quoted.add(previous_bar[0])
+            if on_latest and shows_quote_day and date is not None:
+                quoted.add(date)
+            fits = [_Fit(_change(bar), bar[0] in quoted) for bar in at_close]
+            if on_quote_day or on_day_before:
+                fits.append(_Fit(None, True))
+            return _View(tuple(fits), not covered)
+        # The list day's close: the bar of that day (the last before it, should the day
+        # have none), or, where the bars do not span the day, what the quote shows of it —
+        # its own day, or the session before. A list day before the first bar is a
+        # session not shown.
+        bar_of_day: _Bar | None = None
+        if last is not None and bars[0][0] <= day <= last:
+            bar_of_day = [bar for bar in bars if bar[0] <= day][-1]
+        fits = [
+            _Fit(_change(bar) if bar[0] == day else None, True)
+            if bar_of_day is not None and bar[0] == bar_of_day[0]
+            else _Fit(_change(bar), False)
+            for bar in at_close
         ]
-        if not hit:
-            return None
-        unknown = any(
-            c not in hit
-            and (
-                any(len(bar) == 2 for bar in at_close(c))
-                or self._unshown(close, c)
-                or self._starts_late(row, c, etf)
+        if on_quote_day:
+            fits.append(_Fit(None, bar_of_day is None and date == day))
+        if on_day_before:
+            fits.append(
+                _Fit(
+                    None,
+                    bar_of_day is None
+                    and date is not None
+                    and date > day
+                    and day >= _weekday_before(date),
+                )
             )
-            for c in pool
-        )
-        if unknown or len({_market(c.code) for c in hit}) > 1:
+        return _View(tuple(fits), not covered or day < bars[0][0])
+
+    def _list_days(self, own: list[_Row]) -> dict[str, str]:
+        """The ETF's list day per market — one list can carry its A shares' closes of
+        one day and its H shares' of another: the day most rows with a single listing to
+        their name sit at that listing's close — more than half of those seen at their
+        close at all, at least two, no tie. A row its quote shows at the close on a
+        session the bars do not show votes for that session too (``_UNSEEN``), and a
+        market whose top vote is such a session gets no day. Asked before the ETF has a
+        day of its own, so :meth:`_view` reads every listing here as undated."""
+        voters: dict[str, int] = {}
+        tally: dict[str, dict[Any, int]] = {}
+        for row in own:
+            close = _number(row.get("close"))
+            if close is None:
+                continue
+            listed = self._of(row)
+            if len(listed) != 1 or not _is_quotable(listed[0]):
+                continue
+            c = listed[0]
+            bars = self.history.get(c.code)
+            if not bars:
+                continue
+            days: dict[Any, None] = dict.fromkeys(bar[0] for bar in bars if _agrees(close, bar[1]))
+            if len(self._view(row, c).fits) > len(days):
+                days[_UNSEEN] = None
+            if not days:
+                continue
+            where = _market(c.code)
+            voters[where] = voters.get(where, 0) + 1
+            counts = tally.setdefault(where, {})
+            for day in days:
+                counts[day] = counts.get(day, 0) + 1
+        out: dict[str, str] = {}
+        for where, counts in tally.items():
+            ranked = sorted(counts.items(), key=lambda item: -item[1])
+            top_day, top = ranked[0]
+            if (
+                top_day is not _UNSEEN
+                and top >= 2
+                and top * 2 > voters[where]
+                and (len(ranked) < 2 or ranked[1][1] != top)
+            ):
+                out[where] = top_day
+        return out
+
+    def _decide(self, row: _Row, etf: _Etf) -> str | None:
+        """The listing the evidence leaves the row, where it leaves one: two it cannot
+        tell apart are two securities, and the row stays null."""
+        alive: list[tuple[_Candidate, _View]] = []
+        for c in self._of(row):
+            if _is_quotable(c) and c.code not in etf.used:
+                view = self._view(row, c)
+                if view.fits or view.open:
+                    alive.append((c, view))
+        # The one listing still open, seen at the row's close on an identified day.
+        if len(alive) == 1 and any(f.sure for f in alive[0][1].fits):
+            return alive[0][0].code
+        # Else the row's own change: one listing carries close and change on one day,
+        # and every other listing still open is seen at the close only on days of
+        # another change.
+        change = _number(row.get("pctChange"))
+        if change is None:
             return None
-        return _narrow(hit, etf)
+        strong = [
+            i
+            for i, (_, view) in enumerate(alive)
+            if any(_change_fits(f.change, change) for f in view.fits)
+        ]
+        unknown = any(
+            i not in strong and (view.open or any(f.change is None for f in view.fits))
+            for i, (_, view) in enumerate(alive)
+        )
+        return alive[strong[0]][0].code if len(strong) == 1 and not unknown else None
+
+    def _could(self, row: _Row, etf: _Etf) -> list[_Candidate]:
+        """The listings a row without a code could still be: not taken, and not ruled
+        out (a listing without a price to check never is)."""
+        priced = _number(row.get("close")) is not None
+        out = []
+        for c in self._of(row):
+            if c.code in etf.used:
+                continue
+            if not (priced and _is_quotable(c)):
+                out.append(c)
+                continue
+            view = self._view(row, c)
+            if view.fits or view.open:
+                out.append(c)
+        return out
+
+    def _place_by_name(self, own: list[_Row], etf: _Etf) -> None:
+        """Where no price is left to choose. The markets this ETF holds, as far as
+        anything shows: the listings placed, and the rows without a code whose remaining
+        listings all trade in one market. A row that could be in two markets (an A/H
+        name, or a Hong Kong listing whose name starts with the row's: 中国石油 /
+        中国石油股份) leaves the ETF's market unknown, as does a name whose lookup
+        failed. A prefix listing counts here; a code is still filled from exact names
+        only."""
+        markets = {_market(code) for code in etf.used}
+        undecided = any(row["componentName"] in self.failed for row in own)
+        for row in own:
+            if self.codes.get(id(row)):
+                continue
+            held = {_market(c.code) for c in self._could(row, etf)}
+            if len(held) > 1:
+                undecided = True
+            else:
+                markets |= held
+        if not undecided and len(markets) == 1:
+            etf.market = next(iter(markets))
+        # A listing the prices left two rows picking is not a third row's to take on its
+        # name.
+        contested = etf.contested
+        picks: dict[int, tuple[_Row, str]] = {}
+        for row in own:
+            if id(row) in self.codes:
+                continue
+            # A name stands only where no price is left to choose: an exact name, in the
+            # ETF's one market, not ruled out. With one priced listing still open it
+            # stands for that one alone; with several — the prices could not tell them
+            # apart — for none.
+            could = self._could(row, etf)
+            priced = (
+                [c for c in could if _is_quotable(c)]
+                if _number(row.get("close")) is not None
+                else []
+            )
+            left = priced if len(priced) == 1 else ([] if priced else could)
+            pool = [c for c in left if not c.prefix and _market(c.code) == etf.market]
+            code = _narrow(pool, etf) if etf.market and pool else None
+            if code and code not in contested:
+                picks[id(row)] = (row, code)
+        self._place_alone(picks, etf)
+        for row in own:
+            if id(row) not in self.codes:
+                self._place(row, None, etf)
 
     def take_candidates(self, found: list[list[_Candidate] | None]) -> None:
         """Each name's candidates, in ``names`` order; ``None`` for a failed lookup."""
@@ -525,167 +593,70 @@ class _Fill:
             )
         )
 
-    def place_by_price(self, quotes: dict[str, _Quote]) -> None:
-        """Prices first, over every row: a listing its own price confirms is taken
-        before a row of the same name (the other share class of an A+H pair) can claim
-        it by name alone. A listing the quote misses is checked against its daily
-        closes in :meth:`place_lagging`."""
+    def place_by_quote(self, quotes: dict[str, _Quote]) -> None:
+        """The quote alone settles a row with one listing to its name: there is nothing
+        to rule out. A name left with one because another row took the other is weighed
+        like the rest (:meth:`settle`), or the answer would depend on which of the two
+        rows came first."""
         self.quotes = quotes
-        prices: _Prices = {
-            code: [p for p in (q.previous, q.latest) if p is not None] for code, q in quotes.items()
-        }
-        for fund_code in dict.fromkeys(row.get("fundCode") for row in self.pending):
-            own = [row for row in self.pending if row.get("fundCode") == fund_code]
-            etf = _Etf(exchange=_exchange(str(fund_code)))
-            self.etfs.append((own, etf))
+        for fund_code in dict.fromkeys(_key(row.get("fundCode")) for row in self.pending):
+            own = [row for row in self.pending if _key(row.get("fundCode")) == fund_code]
+            etf = _Etf(exchange=_exchange(str(own[0].get("fundCode"))))
+            self.etfs[fund_code] = (own, etf)
+            picks: dict[int, tuple[_Row, str]] = {}
             for row in own:
-                matched = _by_price(row, self._of(row), prices, etf, _is_quotable)
-                if matched is _Open.OPEN:
+                close = _number(row.get("close"))
+                if close is None:
                     continue
-                held = {_market(c.code) for c in matched}
-                if len(held) == 1 and any(
-                    _is_quotable(c) and _market(c.code) not in held for c in self._of(row)
-                ):
-                    self.unverified[id(row)] = matched
-                else:
-                    self._settle(row, matched, etf)
+                listed = [c for c in self._of(row) if _is_quotable(c)]
+                if len(listed) == 1 and self._quote_fits(close, listed[0]):
+                    picks[id(row)] = (row, listed[0].code)
+            self._place_alone(picks, etf)
 
-    def _open(self, own: list[_Row]) -> list[_Row]:
-        return [
-            row
-            for row in own
-            if id(row) not in self.codes
-            and _number(row.get("close")) is not None
-            and any(_is_quotable(c) for c in self._of(row))
-        ]
+    def closes_wanted(self) -> list[str]:
+        """The codes whose daily closes :meth:`settle` needs: every quotable listing of
+        an ETF with a priced row the quote left open — the placed rows' too, whose
+        listings vote on the list's day."""
 
-    def lagging_codes(self) -> list[str]:
-        """A list whose prices lag the quote by a day or more leaves its rows
-        unplaced, as do a suspension, an ex-dividend day and a quote :meth:`place_lagging`
-        has to verify: the codes whose daily closes it needs."""
-        self.lagging = [(own, etf) for own, etf in self.etfs if self._open(own)]
+        def waiting(own: list[_Row]) -> bool:
+            return any(
+                id(row) not in self.codes
+                and _number(row.get("close")) is not None
+                and any(_is_quotable(c) for c in self._of(row))
+                for row in own
+            )
+
         return list(
             dict.fromkeys(
                 c.code
-                for own, _etf in self.lagging
+                for own, _etf in self.etfs.values()
+                if waiting(own)
                 for row in own
                 for c in self._of(row)
                 if _is_quotable(c)
             )
         )
 
-    def place_lagging(self, history: _History) -> None:
-        """First the quotes held back in :meth:`place_by_price`: one stands once no
-        listing in another market could still be the row — when the list's prices lag
-        the quote, the row's own listing quotes something else and the other market's
-        can equal the row by chance. Then the open rows, checked against the daily
-        closes of the day the list's prices in each market belong to."""
+    def settle(self, history: _History) -> None:
+        """Every row left, by price or change (:meth:`_decide`), again while a row was
+        placed — a listing one row took is no longer one another could be — then by name
+        (:meth:`_place_by_name`). Rows still without a code end up null."""
         self.history = history
-        for own, etf in self.etfs:
-            etf.days = _list_dates(own, self.candidates, history)
-        for own, etf in self.etfs:
-            for row in own:
-                quoted = self.unverified.get(id(row))
-                if quoted is None:
-                    continue
-                if not self._contested(row, quoted, etf) and all(
-                    c.code not in etf.used for c in quoted
-                ):
-                    self._settle(row, quoted, etf)
-                else:
-                    self.tied[id(row)] = quoted
-        for own, etf in self.lagging:
-            on_date = _closes_on(etf.days, history)
-            for row in self._open(own):
-                # A listing without a close on its market's day (that market has none,
-                # or the listing no daily closes) is ruled out only when none of its
-                # recent closes agrees.
-                def unchecked(c: _Candidate, row: _Row = row, etf: _Etf = etf) -> bool:
-                    return _is_quotable(c) and self._may_be(row, c, etf)
-
-                matched = _by_price(row, self._of(row), on_date, etf, unchecked)
-                if matched is not _Open.OPEN:
-                    self._settle(row, matched, etf)
-
-    def _eliminate(self, own: list[_Row], etf: _Etf) -> None:
-        """Rows the prices left open settle without the ETF's market: a price tie by the
-        listings other rows have taken — what is left of it in one market is final, once
-        no listing in another market could still be the row — and any row by its own
-        change (:meth:`_by_change`). Repeated until nothing moves, so the outcome does
-        not hang on row order — and done before the market is judged, which may rest on
-        what it settles. A tie whose every listing another row took is left with nothing
-        only then: its own change may still point to a listing its price did not."""
-        moved = True
-        while moved:
-            moved = False
-            for row in own:
-                if id(row) in self.codes:
-                    continue
-                matched = self.tied.get(id(row))
-                if matched is not None:
-                    left = [c for c in matched if c.code not in etf.used]
-                    if left and not (
-                        len({_market(c.code) for c in left}) > 1 or self._contested(row, left, etf)
-                    ):
-                        self._place(row, _narrow(left, etf), etf)
-                        moved = True
+        for fund_code, (own, _etf) in self.etfs.items():
+            self.market_days[fund_code] = self._list_days(own)
+        for own, etf in self.etfs.values():
+            moved = True
+            while moved:
+                picks: dict[int, tuple[_Row, str]] = {}
+                for row in own:
+                    if id(row) in self.codes or _number(row.get("close")) is None:
                         continue
-                code = self._by_change(row, etf)
-                if code:
-                    self._place(row, code, etf)
-                    moved = True
-        for row in own:
-            matched = self.tied.get(id(row))
-            if matched is not None and all(c.code in etf.used for c in matched):
-                self._place(row, None, etf)
-
-    def place_by_name(self) -> None:
-        for own, etf in self.etfs:
-            self._eliminate(own, etf)
-            # The markets this ETF holds, as far as anything shows: listings its prices
-            # confirmed, and the rows without a code whose remaining candidates all trade
-            # in one market. A row that could be in two markets (an A/H name, or a Hong
-            # Kong listing whose name starts with the row's: 中国石油 / 中国石油股份)
-            # leaves the ETF's market unknown, as does a name whose lookup failed: the
-            # other rows cannot then stand for the whole ETF. That holds for a row a price
-            # narrowed down but could not settle too (a tie across markets, a quote the
-            # other listing's closes do not rule out) — otherwise the other rows' market
-            # would fill it, the very guess the price check held back. A candidate another
-            # row took, or one whose recent closes all disagree, is no longer one the row
-            # could be. A prefix candidate counts here; a code is still filled from exact
-            # names only (_by_name).
-            markets = {_market(code) for code in etf.used}
-            undecided = any(row["componentName"] in self.failed for row in own)
-            for row in own:
-                if self.codes.get(id(row)):
-                    continue
-                held = {
-                    _market(c.code)
-                    for c in self._of(row)
-                    if c.code not in etf.used and self._may_be(row, c, etf)
-                }
-                if len(held) > 1:
-                    undecided = True
-                else:
-                    markets |= held
-            if not undecided and len(markets) == 1:
-                etf.market = next(iter(markets))
-            # The ties still open; only the ETF's one market breaks them, and only for a
-            # listing in it — so nothing placed from here on adds a market to the evidence
-            # above. Ties first: a listing a row's price agrees with goes to it before a
-            # row of the same name claims it by name alone.
-            for row in own:
-                matched = self.tied.get(id(row))
-                if matched is not None:
-                    left = [
-                        c
-                        for c in matched
-                        if c.code not in etf.used and _market(c.code) == etf.market
-                    ]
-                    self._place(row, _narrow(left, etf) if left else None, etf)
-            for row in own:
-                if id(row) not in self.codes:
-                    self._place(row, _by_name(self._of(row), etf), etf)
+                    code = self._decide(row, etf)
+                    if code:
+                        picks[id(row)] = (row, code)
+                moved = self._place_alone(picks, etf)
+        for own, etf in self.etfs.values():
+            self._place_by_name(own, etf)
 
     def result(self) -> tuple[list[Any], list[_Row]]:
         """The rows with ``componentCode`` filled in, and the rows left without one
@@ -721,6 +692,7 @@ def _beijing_window() -> tuple[str, str]:
 
 
 def _merged(parts: list[dict[str, _T]]) -> dict[str, _T]:
+    """The answers of every batch, a later one's code overwriting an earlier one's."""
     out: dict[str, _T] = {}
     for part in parts:
         out.update(part)
@@ -779,7 +751,8 @@ def _iso_day(value: Any) -> str | None:
 
 def _quotes(payload: Any) -> dict[str, _Quote]:
     """Previous close, latest price and the latest price's trading day per code the
-    realtime quote knows."""
+    realtime quote knows: a code with neither price is left out, and a code listed twice
+    keeps its last entry."""
     out: dict[str, _Quote] = {}
     for row in _rows(payload):
         if not isinstance(row, dict) or not isinstance(row.get("securityCode"), str):
@@ -797,7 +770,8 @@ def _quotes(payload: Any) -> dict[str, _Quote]:
 def _daily_closes(payload: Any) -> _History:
     """Daily closes per code, oldest first, each with that day's change in percent when
     the previous close is known — from the two closes rather than the bar's own
-    ``pctChange``, which Hong Kong rounds to two decimals."""
+    ``pctChange``, which Hong Kong rounds to two decimals. A bar whose close is not a
+    number is left out."""
     out: _History = {}
     for bar in _rows(payload):
         if not isinstance(bar, dict):
@@ -878,9 +852,12 @@ class _TableSearch:
             if len(name) >= 2
             else []
         )
+        # One entry per listing of the table, as a JavaScript Set of its rows keeps them:
+        # by identity, so a row the table holds twice is two.
+        listed = {id(listing): listing for listing in [*exact, *prefix]}
         return [
             {"gtsCode": code, "gtsName": gts_name, "category": "stock"}
-            for code, gts_name in dict.fromkeys([*exact, *prefix])
+            for code, gts_name in listed.values()
         ]
 
 
@@ -973,8 +950,12 @@ def _candidates_for(name: str, lookup: CodeLookup) -> list[_Candidate] | None:
         found = _to_candidates(lookup.search(key))
         exact = _exact(found, key)
         if _wants_us_suffix(key, exact):
-            for suffix in ("O", "N"):
-                exact += _by_ticker(lookup.search(f"{key}.{suffix}"), key)
+            by_suffix = [
+                c
+                for suffix in ("O", "N")
+                for c in _by_ticker(lookup.search(f"{key}.{suffix}"), key)
+            ]
+            exact = _with_suffixed(exact, by_suffix)
         return _with_prefixes(found, exact, key)
     except Exception:
         return None
@@ -982,7 +963,7 @@ def _candidates_for(name: str, lookup: CodeLookup) -> list[_Candidate] | None:
 
 def fill_component_codes(fill: _Fill, lookup: CodeLookup, *, concurrency: int) -> _Fill:
     fill.take_candidates(_run(fill.names, lambda name: _candidates_for(name, lookup), concurrency))
-    fill.place_by_price(
+    fill.place_by_quote(
         _merged(
             _run(
                 _in_batches(fill.quotable(), _QUOTE_BATCH),
@@ -991,19 +972,18 @@ def fill_component_codes(fill: _Fill, lookup: CodeLookup, *, concurrency: int) -
             )
         )
     )
-    wanted = fill.lagging_codes()
+    history: _History = {}
+    wanted = fill.closes_wanted()
     if wanted:
         start, end = _beijing_window()
-        fill.place_lagging(
-            _merged(
-                _run(
-                    _in_batches(wanted, _CLOSES_BATCH),
-                    lambda batch: _splitting(batch, lambda c: lookup.closes(c, start, end)),
-                    concurrency,
-                )
+        history = _merged(
+            _run(
+                _in_batches(wanted, _CLOSES_BATCH),
+                lambda batch: _splitting(batch, lambda c: lookup.closes(c, start, end)),
+                concurrency,
             )
         )
-    fill.place_by_name()
+    fill.settle(history)
     return fill
 
 
@@ -1113,8 +1093,12 @@ async def _candidates_for_async(name: str, lookup: AsyncCodeLookup) -> list[_Can
         found = _to_candidates(await lookup.search(key))
         exact = _exact(found, key)
         if _wants_us_suffix(key, exact):
-            for suffix in ("O", "N"):
-                exact += _by_ticker(await lookup.search(f"{key}.{suffix}"), key)
+            by_suffix = [
+                c
+                for suffix in ("O", "N")
+                for c in _by_ticker(await lookup.search(f"{key}.{suffix}"), key)
+            ]
+            exact = _with_suffixed(exact, by_suffix)
         return _with_prefixes(found, exact, key)
     except Exception:
         return None
@@ -1133,8 +1117,9 @@ async def fill_component_codes_async(
 
     fill.take_candidates(await _run_async(fill.names, candidates, concurrency))
     batches = _in_batches(fill.quotable(), _QUOTE_BATCH)
-    fill.place_by_price(_merged(await _run_async(batches, quoted, concurrency)))
-    wanted = fill.lagging_codes()
+    fill.place_by_quote(_merged(await _run_async(batches, quoted, concurrency)))
+    history: _History = {}
+    wanted = fill.closes_wanted()
     if wanted:
         start, end = _beijing_window()
 
@@ -1144,9 +1129,8 @@ async def fill_component_codes_async(
         async def dated(batch: list[str]) -> _History:
             return await _splitting_async(batch, closes)
 
-        history = await _run_async(_in_batches(wanted, _CLOSES_BATCH), dated, concurrency)
-        fill.place_lagging(_merged(history))
-    fill.place_by_name()
+        history = _merged(await _run_async(_in_batches(wanted, _CLOSES_BATCH), dated, concurrency))
+    fill.settle(history)
     return fill
 
 

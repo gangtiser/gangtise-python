@@ -1,6 +1,8 @@
 # ruff: noqa: RUF001, RUF003
 # (Disabled file-wide: the hint fixtures quote the server's own Chinese error
 # messages verbatim, and the comments explaining them use fullwidth punctuation.)
+import re
+
 import pytest
 
 from gangtise_openapi._errors import (
@@ -10,6 +12,7 @@ from gangtise_openapi._errors import (
     DownloadError,
     GangtiseError,
     ValidationError,
+    missing_trade_date_only,
 )
 
 
@@ -352,3 +355,64 @@ def test_unknown_field_name_hint_points_at_the_returned_columns():
         assert hint is not None and "去掉 field 参数" in hint
     assert ApiError("参数值非法", code="100005").hint == ERROR_HINTS["100005"]
     assert "去掉 field" not in (ApiError("fieldList 枚举值非法: x", code="100003").hint or "")
+
+
+# ─── the refusal the indicator resend reads (TS v0.53.2 missingTradeDateOnly) ───
+
+
+def test_missing_trade_date_only_names_the_indicators_or_variables():
+    both = "finc_pe: 必填参数 tradeDate 不能为空; div_cash_yld: 必填参数 tradeDate 不能为空"
+    assert missing_trade_date_only(both, ["finc_pe", "div_cash_yld", "qte_close"]) == [
+        "finc_pe",
+        "div_cash_yld",
+    ]
+    screener = (
+        "F1 (指标代码 finc_pe): 必填参数 tradeDate 不能为空; "
+        "F2 (指标代码 finc_pe): 必填参数 tradeDate 不能为空"
+    )
+    assert missing_trade_date_only(screener, ["F1", "F2"]) == ["F1", "F2"]
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "指标 finc_pe 缺少必填参数 tradeDate",
+        "finc_pe：必填参数 tradeDate 不能为空",
+        "finc_pe: 必填参数 tradeDate 不能为空。",
+        "finc_pe: 必填参数tradeDate不能为空",
+    ],
+)
+def test_missing_trade_date_only_reads_either_layout(message):
+    assert missing_trade_date_only(message, ["finc_pe"]) == ["finc_pe"]
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "finc_pe: 必填参数 tradeDate 不能为空; is_op_rev: 不支持参数 tradeDate; 必填参数 reportDate 不能为空",
+        "is_op_rev: 必填参数 reportDate 不能为空",
+        "finc_ps: 必填参数 tradeDate 不能为空",
+        "finc_pe: 必填参数 tradeDate 不能为空，且 reportDate 超出范围",
+        "finc_pe: 必填参数 tradeDate 不能为空; 服务繁忙",
+        "指标 finc_pe 缺少必填参数 tradeDate 与 reportDate",
+        "缺少必填参数",
+        "",
+    ],
+)
+def test_missing_trade_date_only_names_nothing_when_the_refusal_says_anything_else(message):
+    assert missing_trade_date_only(message, ["finc_pe", "is_op_rev"]) is None
+
+
+@pytest.mark.parametrize(
+    ("message", "code"),
+    [
+        ("finc_pe: 必填参数 tradeDate 不能为空", "100001"),
+        ("finc_pe: 必填参数 tradeDate 不能为空", "100003"),
+        ("指标 finc_pe 缺少必填参数 tradeDate", "100001"),
+        ("finc_pe：必填参数 tradeDate 不能为空", "100001"),
+    ],
+)
+def test_missing_trade_date_hint_says_how_to_pass_it_not_that_it_was_resent(message, code):
+    hint = ApiError(message, code).hint or ""
+    assert '"tradeDate": "YYYY-MM-DD"' in hint
+    assert re.search(r"已.{0,6}重发", hint) is None

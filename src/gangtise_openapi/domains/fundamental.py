@@ -3,16 +3,17 @@
 # text that intentionally uses fullwidth punctuation.)
 from __future__ import annotations
 
-import calendar
 import datetime as dt
 import re
+import time
 import warnings
+from collections.abc import Callable, Generator
 from typing import Any
 
 import pandas as pd
 
 from gangtise_openapi._client import AsyncGangtiseClient, GangtiseClient
-from gangtise_openapi._errors import ValidationError
+from gangtise_openapi._errors import ApiError, ValidationError
 from gangtise_openapi._normalize import to_dataframe
 from gangtise_openapi.domains._common import (
     _BEIJING,
@@ -270,29 +271,17 @@ def _valuation_rows(rows: list[Any], *, skip_null: bool, filter_fields: list[str
     return [{k: v for k, v in r.items() if k not in filter_fields} for r in kept]
 
 
-# ---- US statements: one fiscal year per request (TS v0.52.2) ----
+# ---- Statement notes: latest outside the range, a range cut at the history window ----
 
-# The US statements answer a request spanning more than one fiscal year with one fiscal
-# year per period type and report type, not necessarily the latest, without an error
-# (probed 2026-11-22: AAPL.O 2015-2025 annual → one report; 2024 + 2025 annual → one of
-# the two; 2023-09-30..2024-09-28 annual → one; MSFT.O / NVDA.O and all three statements
-# alike — which year stays differs between statements and over time). A single fiscal
-# year comes back whole.
-_US_STATEMENTS = frozenset(
-    {
-        "fundamental.income-statement-us",
-        "fundamental.balance-sheet-us",
-        "fundamental.cash-flow-us",
-    }
-)
 _EIGHT_DIGITS = re.compile(r"\d{8}", re.ASCII)
 _ISO_PREFIX = re.compile(r"\d{4}-\d{2}-\d{2}", re.ASCII)
+_INTEGER = re.compile(r"\s*[+-]?\d+\s*", re.ASCII)
 
 
-def _iso_day(value: Any) -> dt.date | None:
-    """``yyyyMMdd`` or ``yyyy-MM-dd…`` as a date; None for anything that is not a real
-    day (``00000000`` included) or lies near the calendar's edges, which the ±371-day
-    arithmetic of :func:`_another_end` would cross."""
+def _iso_day(value: Any) -> str | None:
+    """``yyyyMMdd`` (the statements' ``endDate``) or ``yyyy-MM-dd…`` (top holders'
+    ``reportPeriod``) as ``yyyy-MM-dd``; None for a day that does not exist
+    (``00000000``), so the row is not placed."""
     text = "" if value is None else str(value)
     if _EIGHT_DIGITS.fullmatch(text):
         text = f"{text[:4]}-{text[4:6]}-{text[6:8]}"
@@ -301,104 +290,310 @@ def _iso_day(value: Any) -> dt.date | None:
     else:
         return None
     try:
-        day = dt.date.fromisoformat(text)
+        return dt.date.fromisoformat(text).isoformat()
     except ValueError:
         return None
-    return day if 1000 <= day.year <= 9000 else None
 
 
-def _same_month_end(day: dt.date, years: int) -> dt.date:
-    year = day.year + years
-    return dt.date(year, day.month, calendar.monthrange(year, day.month)[1])
+def _statement_year(row: dict[str, Any]) -> str | None:
+    year = row.get("fiscalYear")
+    return None if year is None or year == "" else str(year)
 
 
-def _another_end(ends: list[dt.date], start: dt.date, last: dt.date) -> str | None:
-    """How surely ``start..last`` holds another end of a period type it returned one end
-    of: ``"surely"``, ``"maybe"`` or None.
-
-    A 52/53-week year counts whole weeks, so all its ends fall on one weekday, and some
-    of them on a month-end too (AAPL.O: Q1 2022-12-31 and FY 2023-09-30, both
-    Saturdays); the four calendar quarter-ends of a year never all share a weekday. So
-    ends that are all month-ends on two weekdays or more mean calendar quarters, and the
-    other end is the same month-end a year away. Anything else — one weekday, one end
-    alone, an end off a month-end — is read as whole weeks, the reading that errs toward
-    a note: the other end lies 364 to 371 days away (AAPL.O annual: 2022-09-24,
-    2023-09-30, 2024-09-28), so a range past 371 days holds it, one reaching only 364 may.
-    """
-    calendar_quarters = len({d.weekday() for d in ends}) > 1 and all(
-        (d + dt.timedelta(days=1)).day == 1 for d in ends
-    )
-    maybe = False
-    for end in ends:
-        if calendar_quarters:
-            if start <= _same_month_end(end, -1) or _same_month_end(end, 1) <= last:
-                return "surely"
-            continue
-        if start <= end - dt.timedelta(days=371) or end + dt.timedelta(days=371) <= last:
-            return "surely"
-        if start <= end - dt.timedelta(days=364) or end + dt.timedelta(days=364) <= last:
-            maybe = True
-    return "maybe" if maybe else None
+def _asked_years(body: dict[str, Any]) -> list[str]:
+    """``fiscalYear`` as the rows carry it: the endpoints take 02020 and +2020 for 2020."""
+    return [
+        str(int(year)) if _INTEGER.fullmatch(str(year)) else str(year)
+        for year in body.get("fiscalYear") or []
+    ]
 
 
-def _us_span(rows: list[Any], body: dict[str, Any], today: dt.date) -> str | None:
-    """Whether a US-statement answer shows the one-fiscal-year cut: ``"surely"`` /
-    ``"maybe"`` when no period type × report type covers two fiscal years and the
-    request spans more than one — two or more ``fiscalYear``, none (the whole history),
-    or dates (which override ``fiscalYear``) holding another end of a period type that
-    came back. Once every year comes back a type covers two and this goes quiet.
-    ``latest`` alone asks for the newest report (two rows on AAPL.O, two different
-    labels), not a span."""
-    requested = body.get("period") or []
-    if requested and all(p == "latest" for p in requested):
-        return None
-    records = [r for r in rows if isinstance(r, dict)]
-    if not records:
-        return None
-    covered: dict[tuple[str, str], set[str]] = {}
-    for r in records:
-        year = r.get("fiscalYear")
-        key = (repr(r.get("period")), repr(r.get("reportType")))
-        covered.setdefault(key, set()).add(repr(r.get("endDate") if year is None else year))
-    if any(len(years) > 1 for years in covered.values()):
-        return None
-    start, end = _iso_day(body.get("startDate")), _iso_day(body.get("endDate"))
-    if start is None and end is None:
-        return "surely" if len(body.get("fiscalYear") or []) != 1 else None
-    ends = [d for d in (_iso_day(r.get("endDate")) for r in records) if d is not None]
-    if start is None:
-        return "surely" if ends else None
-    return _another_end(ends, start, end or today)
+def _asks_a_range(body: dict[str, Any]) -> bool:
+    """Both statement notes are about the years or dates asked: without them there is
+    nothing to say, and the rows (the whole history then, the largest answer) are not read."""
+    return bool(body.get("startDate") or body.get("endDate") or body.get("fiscalYear"))
 
 
-def _note_us_one_fiscal_year(
-    endpoint_key: str, result: Any, body: dict[str, Any], *, stacklevel: int = 4
-) -> None:
-    """UserWarning when :func:`_us_span` reads the cut; the rows come back unchanged and
-    unflagged. A layout the DataFrame path refuses is skipped here: ``raw=True`` hands
-    it back as it came, and the DataFrame path raises right after."""
+def _row_dicts(result: Any) -> list[dict[str, Any]]:
+    """The rows as dicts, whatever shape they came in; none for a layout the DataFrame path
+    refuses (``raw=True`` hands it back as it came, and the DataFrame path raises after)."""
     try:
         rows = _extract_rows(result)
     except ValidationError:
+        return []
+    return [row for row in rows if isinstance(row, dict)]
+
+
+def _latest_outside(
+    rows: list[dict[str, Any]],
+    body: dict[str, Any],
+    date_of: Callable[[dict[str, Any]], str | None],
+    year_of: Callable[[dict[str, Any]], str | None],
+    *,
+    years_windowed: bool = True,
+) -> str | None:
+    """What to say when ``latest`` brought a report outside the years or dates asked for.
+
+    ``latest`` ignores the years and dates: alone it answers the newest report whatever
+    they say, and beside another period the A-share statements and top holders add the
+    newest report on top (probed 2026-11-28: 600519.SH fiscalYear 2020 + latest →
+    2026-09-30; + annual → 2020-12-31 and 2026-09-30). Said so that a year's export does
+    not quietly carry another year's report. Beside another period, when every row is
+    placed and lies outside, none of what was asked came back and dropping latest brings
+    110003 or no rows: said instead of "drop latest", with the history window among the
+    causes unless ``years_windowed`` is False (top holders by years, which answered 2005
+    on an account whose window opens in 2016). A row without a date or year might be one
+    that was asked, so then nothing is said (TS v0.54.0 ``noteLatestOutside``)."""
+    requested = body.get("period") or []
+    if "latest" not in requested:
+        return None
+    start, end = body.get("startDate"), body.get("endDate")
+    years = _asked_years(body)
+    dated = bool(start or end)
+    if not dated and not years:
+        return None
+
+    def outside(row: dict[str, Any]) -> bool:
+        day = date_of(row)
+        if day is None:
+            return False
+        if dated:
+            return bool(start and day < start) or bool(end and day > end)
+        year = year_of(row)
+        return year is not None and year not in years
+
+    outside_rows = [row for row in rows if outside(row)]
+    if not outside_rows:
+        return None
+    ends = list(dict.fromkeys(str(date_of(row)) for row in outside_rows))
+    asked = f"the dates {start or ''}..{end or ''}" if dated else f"fiscal_year {', '.join(years)}"
+    if any(p != "latest" for p in requested) and len(outside_rows) == len(rows):
+        cause = (
+            "either there is none, or the ones asked for lie before your account's history window"
+            if dated or years_windowed
+            else "there is none"
+        )
+        tail = (
+            f"Nothing inside {asked} came back ({cause}), so dropping latest will not bring "
+            "any either."
+        )
+    else:
+        tail = "Drop latest to keep to what was asked."
+    many = len(ends) > 1
+    return (
+        f"the report{'s' if many else ''} ending {', '.join(ends)} {'lie' if many else 'lies'} "
+        f"outside {asked}: period 'latest' ignores fiscal_year and the dates and returns the "
+        f"newest report. {tail}"
+    )
+
+
+# How long the window checks of one call may hold its rows up, all of them together. They
+# answer in a fraction of a second; a slow server is not waited out.
+_WINDOW_CHECK_SECONDS = 5.0
+
+
+def _window_checks(
+    rows: list[dict[str, Any]], body: dict[str, Any]
+) -> Generator[dict[str, Any], str, str | None]:
+    """The questions that tell whether a statement query was cut at the account's history
+    window, and what to say if it was.
+
+    Yields the fields to ask the endpoint again with (over ``securityCode``), and is sent
+    what the endpoint said: ``"before"`` (refused as wholly before the window, 110003),
+    ``"inside"`` (answered) or ``"unknown"`` (anything else, which tells nothing). Returns
+    the note, or None.
+
+    The statements answer dates or fiscal years that reach before the window with the
+    reports inside it and no error, and refuse (110003) dates or years wholly before it —
+    a single day as well, whatever the security or period (probed 2026-11-28 on the
+    A-share, single-quarter, HK and US statements of an account whose window opens on
+    2016-01-01: 2015-12-31 alone → 110003, 2016-01-01 alone → no rows; 688981.SH, listed
+    in 2020, alike). So whether a range was cut is asked, not guessed from the rows: when
+    the earliest report inside the range ends after ``startDate``, or none came back, that
+    day alone is asked once more (not for a one-day range, which asked it already); when
+    requested fiscal years below the earliest one returned came back empty — below the
+    latest year asked, when none did — the latest of them is asked alone, and then, unless
+    refused, the others from the earliest on while 110003 comes back (the window is a lower
+    bound, so the years before it come first). Rows or no rows say nothing — a company that
+    listed later or reported less often is not cut. What did come back is told only when
+    every row has a date (a year). Top holders answer a day before the window with no rows,
+    not 110003, so they cannot be asked (TS v0.54.0 ``noteCutAtWindow``)."""
+    requested = body.get("period") or []
+    # latest alone answers the newest report whatever the range: nothing was cut from it.
+    if requested and all(p == "latest" for p in requested):
+        return None
+    start, end = body.get("startDate"), body.get("endDate")
+    if start:
+        days = [_iso_day(row.get("endDate")) for row in rows]
+        first = min(
+            (d for d in days if d is not None and d >= start and (not end or d <= end)),
+            default=None,
+        )
+        # A one-day range was that question already.
+        if first == start or start == end:
+            return None
+        if (yield {"startDate": start, "endDate": start}) != "before":
+            return None
+        tail = ""
+        if all(d is not None for d in days):
+            tail = (
+                f" The earliest report returned ends {first}."
+                if first
+                else " No report inside the range came back."
+            )
+        return (
+            f"start_date {start} lies before your account's history window: the reports "
+            f"ending before the window are not returned, and no error says so.{tail}"
+        )
+    if end:
+        return None
+    years = sorted({y for y in _asked_years(body) if _INTEGER.fullmatch(y)}, key=int)
+    if not years:
+        return None
+    years_of = [_statement_year(row) for row in rows]
+    returned = [int(y) for y in years_of if y is not None and y in years]
+    # The years below the earliest that came back may be cut. With none back and no latest,
+    # the request was not refused, so the latest year asked lies inside the window; with
+    # latest it may not (latest answers years wholly before it with the newest report).
+    earliest: float
+    if returned:
+        earliest = min(returned)
+    elif "latest" in requested:
+        earliest = float("inf")
+    else:
+        earliest = int(years[-1])
+    below = [y for y in years if int(y) < earliest]
+    if not below:
+        return None
+    # The latest of them refused means every earlier one is too; otherwise they are asked
+    # from the earliest on, while 110003 comes back.
+    cut = below
+    answer = yield {"fiscalYear": [below[-1]]}
+    if answer == "unknown":
+        return None
+    if answer == "inside":
+        cut = []
+        for year in below[:-1]:
+            answer = yield {"fiscalYear": [year]}
+            if answer == "unknown":
+                return None
+            if answer == "inside":
+                break
+            cut.append(year)
+    if not cut:
+        return None
+    rest = [y for y in years if y not in cut]
+    tail = ""
+    if all(y is not None for y in years_of):
+        if returned:
+            tail = f" The earliest fiscal year returned is {int(earliest)}."
+        elif rest:
+            tail = f" No report of fiscal_year {', '.join(rest)} came back either."
+    many = len(cut) > 1
+    return (
+        f"fiscal_year {', '.join(cut)} {'lie' if many else 'lies'} before your account's "
+        f"history window: {'they are' if many else 'it is'} not returned, and no error says "
+        f"so.{tail}"
+    )
+
+
+def _window_answer(error: Exception | None) -> str:
+    if error is None:
+        return "inside"
+    return "before" if isinstance(error, ApiError) and error.code == "110003" else "unknown"
+
+
+def _note_statement_rows(
+    client: GangtiseClient, endpoint_key: str, result: Any, body: dict[str, Any]
+) -> None:
+    """The two statement notes as UserWarnings; the rows come back unchanged. The window
+    checks go out before the rows are returned, each only once — no retry, no login, the
+    token at hand (``_call_once``) — within ``_WINDOW_CHECK_SECONDS`` from the first: one
+    still out at the deadline is aborted and tells nothing, and none is sent after it."""
+    if not _asks_a_range(body):
         return
-    span = _us_span(rows, body, dt.datetime.now(_BEIJING).date())
+    rows = _row_dicts(result)
     method = endpoint_key.replace("-", "_")
-    if span == "surely":
-        warnings.warn(
-            f"{method}: the request spans more than one fiscal year, yet each period type "
-            "and report type came back for one fiscal year only. The US statements answer "
-            "such a request with one fiscal year per period type and report type (not "
-            "necessarily the latest), without an error — query one fiscal_year at a time.",
-            stacklevel=stacklevel,
-        )
-    elif span == "maybe":
-        warnings.warn(
-            f"{method}: the date range may hold two ends of the same period type (52/53-week "
-            "fiscal years end 364 to 371 days apart), yet each period type and report type "
-            "came back for one fiscal year only. If it does, the US statements kept one of "
-            "them, without an error — query one fiscal_year at a time to be sure.",
-            stacklevel=stacklevel,
-        )
+    latest = _latest_outside(rows, body, lambda row: _iso_day(row.get("endDate")), _statement_year)
+    if latest:
+        warnings.warn(f"{method}: {latest}", stacklevel=4)
+    until = time.monotonic() + _WINDOW_CHECK_SECONDS
+    checks = _window_checks(rows, body)
+    try:
+        ask = next(checks)
+        while True:
+            left = until - time.monotonic()
+            error: Exception | None = TimeoutError()
+            if left > 0:
+                try:
+                    client._call_once(
+                        endpoint_key, {"securityCode": body["securityCode"], **ask}, seconds=left
+                    )
+                    error = None
+                except Exception as failure:
+                    error = failure
+                # An answer past the deadline, an error (a 110003) as well, tells nothing.
+                if time.monotonic() > until:
+                    error = TimeoutError()
+            ask = checks.send(_window_answer(error))
+    except StopIteration as done:
+        if done.value:
+            warnings.warn(f"{method}: {done.value}", stacklevel=4)
+
+
+async def _note_statement_rows_async(
+    client: AsyncGangtiseClient, endpoint_key: str, result: Any, body: dict[str, Any]
+) -> None:
+    """Async mirror of :func:`_note_statement_rows`."""
+    if not _asks_a_range(body):
+        return
+    rows = _row_dicts(result)
+    method = endpoint_key.replace("-", "_")
+    latest = _latest_outside(rows, body, lambda row: _iso_day(row.get("endDate")), _statement_year)
+    if latest:
+        warnings.warn(f"{method}: {latest}", stacklevel=4)
+    until = time.monotonic() + _WINDOW_CHECK_SECONDS
+    checks = _window_checks(rows, body)
+    try:
+        ask = next(checks)
+        while True:
+            left = until - time.monotonic()
+            error: Exception | None = TimeoutError()
+            if left > 0:
+                try:
+                    await client._call_once(
+                        endpoint_key, {"securityCode": body["securityCode"], **ask}, seconds=left
+                    )
+                    error = None
+                except Exception as failure:
+                    error = failure
+                # An answer past the deadline, an error (a 110003) as well, tells nothing.
+                if time.monotonic() > until:
+                    error = TimeoutError()
+            ask = checks.send(_window_answer(error))
+    except StopIteration as done:
+        if done.value:
+            warnings.warn(f"{method}: {done.value}", stacklevel=4)
+
+
+def _note_top_holder_rows(result: Any, body: dict[str, Any]) -> None:
+    """``latest`` outside the years or dates (:func:`_latest_outside`); not judged by the
+    window, which this endpoint cannot be asked about (a range before it comes back empty,
+    not refused)."""
+
+    def date_of(row: dict[str, Any]) -> str | None:
+        return _iso_day(row.get("reportPeriod"))
+
+    def year_of(row: dict[str, Any]) -> str | None:
+        day = date_of(row)
+        return day[:4] if day else None
+
+    # Its one note is about latest: without it the rows are not read.
+    if not _asks_a_range(body) or "latest" not in (body.get("period") or []):
+        return
+    note = _latest_outside(_row_dicts(result), body, date_of, year_of, years_windowed=False)
+    if note:
+        warnings.warn(f"fundamental.top_holders: {note}", stacklevel=3)
 
 
 class Fundamental:
@@ -450,8 +645,7 @@ class Fundamental:
             }
         )
         result = self._client._call(endpoint_key, body=body)
-        if endpoint_key in _US_STATEMENTS:
-            _note_us_one_fiscal_year(endpoint_key, result, body)
+        _note_statement_rows(self._client, endpoint_key, result, body)
         if raw:
             return result  # type: ignore[no-any-return]
         return _result_to_dataframe(result)
@@ -477,8 +671,14 @@ class Fundamental:
         🔴 period、fiscal_year、日期都不传时返回全部历史报告期，不是最新一期——只要最新一期就传
         period="latest"。fiscal_year 或 start_date/end_date 单传返回该范围内各期，period 单传返回
         所有该类报告（如 "annual" 即历年年报）；年份与日期都给时按日期取。latest 不受年份 / 日期
-        约束（返回全部报告里的最新一期），与其他取值同传时另加上最新一期，按年份 / 日期取时别带它。
-        多期结果不按报告期排序，按 endDate 排好再用。
+        约束（返回全部报告里的最新一期），与其他取值同传时另加上最新一期，按年份 / 日期取时别带它
+        （返回了范围外的报告期时发 UserWarning）。多期结果按 endDate 升序返回。
+        🔴 早于账号可查下界的报告期不返回、不报错，按返回行的 endDate / fiscalYear 核对实际覆盖了
+        哪几期。整段日期在界外报 110003（带 latest 也照样报）；全部年份在界外同样报 110003，但带
+        latest 时只返回最新一期、不报错（返回的是所问年份之外的那期）。起始日或较早的 fiscal_year
+        早于下界时发 UserWarning：SDK 用同一接口补查确认（免费，接口报 110003 才算；带日期的查询通常
+        多一个请求，每个只发一次、不重试也不为它登录，合计约 5 秒），上市较晚或那段时间本来没有
+        报告的不误报。
         """
         return self._statement(
             "fundamental.income-statement",
@@ -510,7 +710,8 @@ class Fundamental:
         截至 6/30、12/31 的那一季（q2 / q4 服务端报 100005）。
         🔴 period、fiscal_year、日期的规则同累计表：都不传时返回全部历史报告期，只要最新一期就传
         period="latest"；年份或日期单传返回该范围内各期，都给时按日期取；latest 不受年份 / 日期
-        约束，与其他取值同传时另加上最新一期。多期结果不按报告期排序，按 endDate 排好再用。
+        约束，与其他取值同传时另加上最新一期。多期结果按 endDate 升序返回。账号可查下界的规则与
+        补查提示同累计表。
         ⚠️ 返回行的 period 是报告名，不说明是单季值：除一季报外都是该季度单季值——中报、三季报两行
         与累计表同名（「2025年中报」「2025年三季报」），年报行写作「2025年报」（累计表是
         「2025年年报」）。别按 period 标签与累计表合并或对位。
@@ -546,8 +747,14 @@ class Fundamental:
         🔴 period、fiscal_year、日期都不传时返回全部历史报告期，不是最新一期——只要最新一期就传
         period="latest"。fiscal_year 或 start_date/end_date 单传返回该范围内各期，period 单传返回
         所有该类报告（如 "annual" 即历年年报）；年份与日期都给时按日期取。latest 不受年份 / 日期
-        约束（返回全部报告里的最新一期），与其他取值同传时另加上最新一期，按年份 / 日期取时别带它。
-        多期结果不按报告期排序，按 endDate 排好再用。
+        约束（返回全部报告里的最新一期），与其他取值同传时另加上最新一期，按年份 / 日期取时别带它
+        （返回了范围外的报告期时发 UserWarning）。多期结果按 endDate 升序返回。
+        🔴 早于账号可查下界的报告期不返回、不报错，按返回行的 endDate / fiscalYear 核对实际覆盖了
+        哪几期。整段日期在界外报 110003（带 latest 也照样报）；全部年份在界外同样报 110003，但带
+        latest 时只返回最新一期、不报错（返回的是所问年份之外的那期）。起始日或较早的 fiscal_year
+        早于下界时发 UserWarning：SDK 用同一接口补查确认（免费，接口报 110003 才算；带日期的查询通常
+        多一个请求，每个只发一次、不重试也不为它登录，合计约 5 秒），上市较晚或那段时间本来没有
+        报告的不误报。
         """
         return self._statement(
             "fundamental.balance-sheet",
@@ -580,8 +787,14 @@ class Fundamental:
         🔴 period、fiscal_year、日期都不传时返回全部历史报告期，不是最新一期——只要最新一期就传
         period="latest"。fiscal_year 或 start_date/end_date 单传返回该范围内各期，period 单传返回
         所有该类报告（如 "annual" 即历年年报）；年份与日期都给时按日期取。latest 不受年份 / 日期
-        约束（返回全部报告里的最新一期），与其他取值同传时另加上最新一期，按年份 / 日期取时别带它。
-        多期结果不按报告期排序，按 endDate 排好再用。
+        约束（返回全部报告里的最新一期），与其他取值同传时另加上最新一期，按年份 / 日期取时别带它
+        （返回了范围外的报告期时发 UserWarning）。多期结果按 endDate 升序返回。
+        🔴 早于账号可查下界的报告期不返回、不报错，按返回行的 endDate / fiscalYear 核对实际覆盖了
+        哪几期。整段日期在界外报 110003（带 latest 也照样报）；全部年份在界外同样报 110003，但带
+        latest 时只返回最新一期、不报错（返回的是所问年份之外的那期）。起始日或较早的 fiscal_year
+        早于下界时发 UserWarning：SDK 用同一接口补查确认（免费，接口报 110003 才算；带日期的查询通常
+        多一个请求，每个只发一次、不重试也不为它登录，合计约 5 秒），上市较晚或那段时间本来没有
+        报告的不误报。
         """
         return self._statement(
             "fundamental.cash-flow",
@@ -613,7 +826,8 @@ class Fundamental:
         截至 6/30、12/31 的那一季（q2 / q4 服务端报 100005）。
         🔴 period、fiscal_year、日期的规则同累计表：都不传时返回全部历史报告期，只要最新一期就传
         period="latest"；年份或日期单传返回该范围内各期，都给时按日期取；latest 不受年份 / 日期
-        约束，与其他取值同传时另加上最新一期。多期结果不按报告期排序，按 endDate 排好再用。
+        约束，与其他取值同传时另加上最新一期。多期结果按 endDate 升序返回。账号可查下界的规则与
+        补查提示同累计表。
         ⚠️ 返回行的 period 是报告名，不说明是单季值：除一季报外都是该季度单季值——中报、三季报两行
         与累计表同名（「2025年中报」「2025年三季报」），年报行写作「2025年报」（累计表是
         「2025年年报」）。别按 period 标签与累计表合并或对位。
@@ -648,14 +862,13 @@ class Fundamental:
         🔴 period、fiscal_year、日期都不传时返回全部历史报告期，只要最新一期就传 period="latest"。
         fiscal_year 或日期单传返回该范围内各期，period 单传返回所有该类报告；年份与日期都给时按日期
         取。latest 单传时不受年份 / 日期约束（返回全部报告里的最新一期），与其他取值同传时不另加
-        最新一期。多期结果不按报告期排序，按 endDate 排好再用。
-        🔴 非 12 月财年的公司，fiscal_year 与返回的 fiscalYear 都按期末（endDate）所在的自然年算，
-        period 标签按公司财年：如 3 月财年的公司，fiscal_year=2026 返回截至 2026-03-31 的「2026年度
-        报告」与 2026 年 4 月起的「2027一季报」「2027半年报告」，fiscal_year=2027 取不到这两期。按
-        公司财年取数改用日期区间，或按 period 标签筛。
-        ⚠️ period 只给 latest 时（带不带年份 / 日期都一样）可能回两行：同一 endDate，一行是报告期
-        累计，另一行 period 为空串、是最近一个季度的单季值（startDate 为该季度首日）。要累计数取
-        period 非空那行；两行先后不固定，别直接取第一行。
+        最新一期——年份整段早于账号可查下界时例外：只返回最新一期、不报错。多期结果按 endDate 升序
+        返回。账号可查下界的规则与补查提示同 A 股 income_statement。
+        🔴 非 12 月财年的公司，fiscal_year 与返回的 fiscalYear 都按公司财年，与 period 标签的年份一致：
+        如 3 月财年的公司，fiscal_year=2027 返回「2027一季报」「2027半年报告」（期末 2026-06-30、
+        2026-09-30），fiscal_year=2026 是 2025 年 4 月到 2026 年 3 月的四期。按 endDate 所在的自然年
+        取数改用日期区间。
+        返回的固定字段没有 A 股的 earliestAnncDate；timeCovered（报告覆盖的月数）多为 null。
         """
         return self._statement(
             "fundamental.income-statement-hk",
@@ -687,11 +900,13 @@ class Fundamental:
         🔴 period、fiscal_year、日期都不传时返回全部历史报告期，只要最新一期就传 period="latest"。
         fiscal_year 或日期单传返回该范围内各期，period 单传返回所有该类报告；年份与日期都给时按日期
         取。latest 单传时不受年份 / 日期约束（返回全部报告里的最新一期），与其他取值同传时不另加
-        最新一期。多期结果不按报告期排序，按 endDate 排好再用。
-        🔴 非 12 月财年的公司，fiscal_year 与返回的 fiscalYear 都按期末（endDate）所在的自然年算，
-        period 标签按公司财年：如 3 月财年的公司，fiscal_year=2026 返回截至 2026-03-31 的「2026年度
-        报告」与 2026 年 4 月起的「2027一季报」「2027半年报告」，fiscal_year=2027 取不到这两期。按
-        公司财年取数改用日期区间，或按 period 标签筛。
+        最新一期——年份整段早于账号可查下界时例外：只返回最新一期、不报错。多期结果按 endDate 升序
+        返回。账号可查下界的规则与补查提示同 A 股 income_statement。
+        🔴 非 12 月财年的公司，fiscal_year 与返回的 fiscalYear 都按公司财年，与 period 标签的年份一致：
+        如 3 月财年的公司，fiscal_year=2027 返回「2027一季报」「2027半年报告」（期末 2026-06-30、
+        2026-09-30），fiscal_year=2026 是 2025 年 4 月到 2026 年 3 月的四期。按 endDate 所在的自然年
+        取数改用日期区间。
+        返回的固定字段没有 A 股的 earliestAnncDate；timeCovered（报告覆盖的月数）多为 null。
         """
         return self._statement(
             "fundamental.balance-sheet-hk",
@@ -723,14 +938,13 @@ class Fundamental:
         🔴 period、fiscal_year、日期都不传时返回全部历史报告期，只要最新一期就传 period="latest"。
         fiscal_year 或日期单传返回该范围内各期，period 单传返回所有该类报告；年份与日期都给时按日期
         取。latest 单传时不受年份 / 日期约束（返回全部报告里的最新一期），与其他取值同传时不另加
-        最新一期。多期结果不按报告期排序，按 endDate 排好再用。
-        🔴 非 12 月财年的公司，fiscal_year 与返回的 fiscalYear 都按期末（endDate）所在的自然年算，
-        period 标签按公司财年：如 3 月财年的公司，fiscal_year=2026 返回截至 2026-03-31 的「2026年度
-        报告」与 2026 年 4 月起的「2027一季报」「2027半年报告」，fiscal_year=2027 取不到这两期。按
-        公司财年取数改用日期区间，或按 period 标签筛。
-        ⚠️ period 只给 latest 时（带不带年份 / 日期都一样）可能回两行：同一 endDate，一行是报告期
-        累计，另一行 period 为空串、是最近一个季度的单季值（startDate 为该季度首日）。要累计数取
-        period 非空那行；两行先后不固定，别直接取第一行。
+        最新一期——年份整段早于账号可查下界时例外：只返回最新一期、不报错。多期结果按 endDate 升序
+        返回。账号可查下界的规则与补查提示同 A 股 income_statement。
+        🔴 非 12 月财年的公司，fiscal_year 与返回的 fiscalYear 都按公司财年，与 period 标签的年份一致：
+        如 3 月财年的公司，fiscal_year=2027 返回「2027一季报」「2027半年报告」（期末 2026-06-30、
+        2026-09-30），fiscal_year=2026 是 2025 年 4 月到 2026 年 3 月的四期。按 endDate 所在的自然年
+        取数改用日期区间。
+        返回的固定字段没有 A 股的 earliestAnncDate；timeCovered（报告覆盖的月数）多为 null。
         """
         return self._statement(
             "fundamental.cash-flow-hk",
@@ -759,17 +973,13 @@ class Fundamental:
         """查询美股利润表（fundamental.income-statement-us）。
 
         period 美股报告期取值 q1/h1/q3/nsd/annual/latest，支持单值或列表。
-        🔴 一次只取一个财年：请求跨多个财年（fiscal_year 给多个、日期区间覆盖同一报告期的两个期末、
-        或年份与日期都不给——含 period="annual" 单传）时，每种报告期与 report_type 的组合只返回
-        其中一年，不一定是最新那年、不报错。多年数据按 fiscal_year 逐年查；结果呈这种形态时发
-        UserWarning（按日期区间查、只能估算区间里是否有两个期末时措辞为「可能」：52 / 53 周财年的
-        两个期末相隔 364～371 天）。财年按公司财年计（如苹果的财年在 9 月底结束）。
-        单个财年内：fiscal_year 或日期单传返回该范围内各期，都给时按日期取；只要最新一期就传
-        period="latest"，它不受年份 / 日期约束，与其他取值同传时不另加最新一期。多期结果不按报告期
-        排序，按 endDate 排好再用。
-        ⚠️ period 只给 latest 时（带不带年份 / 日期都一样）可能回两行：同一 endDate，一行是报告期
-        累计，另一行 period 为空串、是最近一个季度的单季值（startDate 为该季度首日）。要累计数取
-        period 非空那行；两行先后不固定，别直接取第一行。
+        🔴 period、fiscal_year、日期都不传时返回全部历史报告期，只要最新一期就传 period="latest"。
+        fiscal_year 或日期单传返回该范围内各期（跨多个财年时逐年返回），period 单传返回所有该类报告
+        （如 "annual" 即历年年报）；年份与日期都给时按日期取。财年按公司财年计（如苹果的财年在 9 月底
+        结束）。latest 不受年份 / 日期约束，与其他取值同传时不另加最新一期——年份整段早于账号可查下界
+        时例外：只返回最新一期、不报错。多期结果按 endDate 升序返回。账号可查下界的规则与补查提示同
+        A 股 income_statement。
+        返回的固定字段没有 earliestAnncDate；timeCovered 是报告覆盖的月数（如「12个月」），可为 null。
         """
         return self._statement(
             "fundamental.income-statement-us",
@@ -798,14 +1008,13 @@ class Fundamental:
         """查询美股资产负债表（fundamental.balance-sheet-us）。
 
         period 美股报告期取值 q1/h1/q3/nsd/annual/latest，支持单值或列表。
-        🔴 一次只取一个财年：请求跨多个财年（fiscal_year 给多个、日期区间覆盖同一报告期的两个期末、
-        或年份与日期都不给——含 period="annual" 单传）时，每种报告期与 report_type 的组合只返回
-        其中一年，不一定是最新那年、不报错。多年数据按 fiscal_year 逐年查；结果呈这种形态时发
-        UserWarning（按日期区间查、只能估算区间里是否有两个期末时措辞为「可能」：52 / 53 周财年的
-        两个期末相隔 364～371 天）。财年按公司财年计（如苹果的财年在 9 月底结束）。
-        单个财年内：fiscal_year 或日期单传返回该范围内各期，都给时按日期取；只要最新一期就传
-        period="latest"，它不受年份 / 日期约束，与其他取值同传时不另加最新一期。多期结果不按报告期
-        排序，按 endDate 排好再用。
+        🔴 period、fiscal_year、日期都不传时返回全部历史报告期，只要最新一期就传 period="latest"。
+        fiscal_year 或日期单传返回该范围内各期（跨多个财年时逐年返回），period 单传返回所有该类报告
+        （如 "annual" 即历年年报）；年份与日期都给时按日期取。财年按公司财年计（如苹果的财年在 9 月底
+        结束）。latest 不受年份 / 日期约束，与其他取值同传时不另加最新一期——年份整段早于账号可查下界
+        时例外：只返回最新一期、不报错。多期结果按 endDate 升序返回。账号可查下界的规则与补查提示同
+        A 股 income_statement。
+        返回的固定字段没有 earliestAnncDate；timeCovered 是报告覆盖的月数（如「12个月」），可为 null。
         """
         return self._statement(
             "fundamental.balance-sheet-us",
@@ -834,17 +1043,13 @@ class Fundamental:
         """查询美股现金流量表（fundamental.cash-flow-us）。
 
         period 美股报告期取值 q1/h1/q3/nsd/annual/latest，支持单值或列表。
-        🔴 一次只取一个财年：请求跨多个财年（fiscal_year 给多个、日期区间覆盖同一报告期的两个期末、
-        或年份与日期都不给——含 period="annual" 单传）时，每种报告期与 report_type 的组合只返回
-        其中一年，不一定是最新那年、不报错。多年数据按 fiscal_year 逐年查；结果呈这种形态时发
-        UserWarning（按日期区间查、只能估算区间里是否有两个期末时措辞为「可能」：52 / 53 周财年的
-        两个期末相隔 364～371 天）。财年按公司财年计（如苹果的财年在 9 月底结束）。
-        单个财年内：fiscal_year 或日期单传返回该范围内各期，都给时按日期取；只要最新一期就传
-        period="latest"，它不受年份 / 日期约束，与其他取值同传时不另加最新一期。多期结果不按报告期
-        排序，按 endDate 排好再用。
-        ⚠️ period 只给 latest 时（带不带年份 / 日期都一样）可能回两行：同一 endDate，一行是报告期
-        累计，另一行 period 为空串、是最近一个季度的单季值（startDate 为该季度首日）。要累计数取
-        period 非空那行；两行先后不固定，别直接取第一行。
+        🔴 period、fiscal_year、日期都不传时返回全部历史报告期，只要最新一期就传 period="latest"。
+        fiscal_year 或日期单传返回该范围内各期（跨多个财年时逐年返回），period 单传返回所有该类报告
+        （如 "annual" 即历年年报）；年份与日期都给时按日期取。财年按公司财年计（如苹果的财年在 9 月底
+        结束）。latest 不受年份 / 日期约束，与其他取值同传时不另加最新一期——年份整段早于账号可查下界
+        时例外：只返回最新一期、不报错。多期结果按 endDate 升序返回。账号可查下界的规则与补查提示同
+        A 股 income_statement。
+        返回的固定字段没有 earliestAnncDate；timeCovered 是报告覆盖的月数（如「12个月」），可为 null。
         """
         return self._statement(
             "fundamental.cash-flow-us",
@@ -914,6 +1119,11 @@ class Fundamental:
         em=企业倍数。返回字段只有 7 个：tradeDate / value / percentileRank / average /
         median / upper1Std / lower1Std（**没有 securityCode**）。
 
+        🔴 percentileRank / average / median / upper1Std / lower1Std 都**按查询区间**（start_date 到
+        end_date）统计，不是全历史：同一天的 value 不随区间变，这五列会变——区间越短越不是「历史
+        分位」（只查一天时分位恒为 100）。不给 start_date 得到的是近一年内的分位；要 N 年的历史分位，
+        把 start_date 设到 N 年前，并把 limit 设到不小于区间天数。limit 只截返回的行，不改变统计区间。
+
         🔴 **序列按自然日逐日一行（含周末）**，行数超过 limit 时接口**保留最近的行、丢掉
         区间开头**。limit 省略时按接口默认 2000 显式发送；行数撞满 limit 即在 raw 结果上
         标 partial 并发 UserWarning（首行恰好就是 start_date 说明一行没丢，不标）。取长
@@ -973,8 +1183,12 @@ class Fundamental:
         period 取值 q1/interim/q3/annual/latest，支持单值或列表。
         🔴 period、fiscal_year、日期都不传时返回全部报告期，只要最新一期就传 period="latest"；
         fiscal_year 或日期单传返回该范围内各期，年份与日期都给时按日期取。latest 不受年份 / 日期
-        约束，与其他取值同传时另加上最新一期。多期结果按 reportPeriod 分组、期内按 rank 排，每期
-        行数不固定（早年有的期只有 6～8 名），别按十行切分。
+        约束，与其他取值同传时另加上最新一期（返回了范围外的报告期时发 UserWarning）。多期结果按
+        reportPeriod 分组、期内按 rank 排，每期行数不固定（早年有的期只有 6～8 名），别按十行切分。
+        🔴 按日期区间取时，早于账号可查下界的报告期不返回、不报错：跨过下界从下界那期起返回，整段在
+        界外返回空结果、不报 110003（与三大报表不同；带 latest 时只返回最新一期）。这个接口问不出
+        下界，SDK 不提示截断；空结果先核对起止日期是否落在可查范围内，取长区间时按返回行的
+        reportPeriod 核对首期。
         """
         body = _request_body(
             {
@@ -987,6 +1201,7 @@ class Fundamental:
             }
         )
         result = self._client._call("fundamental.top-holders", body=body)
+        _note_top_holder_rows(result, body)
         if raw:
             return result  # type: ignore[no-any-return]
         return _result_to_dataframe(result)
@@ -1084,8 +1299,7 @@ class AsyncFundamental:
             }
         )
         result = await self._client._call(endpoint_key, body=body)
-        if endpoint_key in _US_STATEMENTS:
-            _note_us_one_fiscal_year(endpoint_key, result, body)
+        await _note_statement_rows_async(self._client, endpoint_key, result, body)
         if raw:
             return result  # type: ignore[no-any-return]
         return _result_to_dataframe(result)
@@ -1109,8 +1323,14 @@ class AsyncFundamental:
         🔴 period、fiscal_year、日期都不传时返回全部历史报告期，不是最新一期——只要最新一期就传
         period="latest"。fiscal_year 或 start_date/end_date 单传返回该范围内各期，period 单传返回
         所有该类报告（如 "annual" 即历年年报）；年份与日期都给时按日期取。latest 不受年份 / 日期
-        约束（返回全部报告里的最新一期），与其他取值同传时另加上最新一期，按年份 / 日期取时别带它。
-        多期结果不按报告期排序，按 endDate 排好再用。
+        约束（返回全部报告里的最新一期），与其他取值同传时另加上最新一期，按年份 / 日期取时别带它
+        （返回了范围外的报告期时发 UserWarning）。多期结果按 endDate 升序返回。
+        🔴 早于账号可查下界的报告期不返回、不报错，按返回行的 endDate / fiscalYear 核对实际覆盖了
+        哪几期。整段日期在界外报 110003（带 latest 也照样报）；全部年份在界外同样报 110003，但带
+        latest 时只返回最新一期、不报错（返回的是所问年份之外的那期）。起始日或较早的 fiscal_year
+        早于下界时发 UserWarning：SDK 用同一接口补查确认（免费，接口报 110003 才算；带日期的查询通常
+        多一个请求，每个只发一次、不重试也不为它登录，合计约 5 秒），上市较晚或那段时间本来没有
+        报告的不误报。
         """
         return await self._statement(
             "fundamental.income-statement",
@@ -1142,7 +1362,8 @@ class AsyncFundamental:
         截至 6/30、12/31 的那一季（q2 / q4 服务端报 100005）。
         🔴 period、fiscal_year、日期的规则同累计表：都不传时返回全部历史报告期，只要最新一期就传
         period="latest"；年份或日期单传返回该范围内各期，都给时按日期取；latest 不受年份 / 日期
-        约束，与其他取值同传时另加上最新一期。多期结果不按报告期排序，按 endDate 排好再用。
+        约束，与其他取值同传时另加上最新一期。多期结果按 endDate 升序返回。账号可查下界的规则与
+        补查提示同累计表。
         ⚠️ 返回行的 period 是报告名，不说明是单季值：除一季报外都是该季度单季值——中报、三季报两行
         与累计表同名（「2025年中报」「2025年三季报」），年报行写作「2025年报」（累计表是
         「2025年年报」）。别按 period 标签与累计表合并或对位。
@@ -1178,8 +1399,14 @@ class AsyncFundamental:
         🔴 period、fiscal_year、日期都不传时返回全部历史报告期，不是最新一期——只要最新一期就传
         period="latest"。fiscal_year 或 start_date/end_date 单传返回该范围内各期，period 单传返回
         所有该类报告（如 "annual" 即历年年报）；年份与日期都给时按日期取。latest 不受年份 / 日期
-        约束（返回全部报告里的最新一期），与其他取值同传时另加上最新一期，按年份 / 日期取时别带它。
-        多期结果不按报告期排序，按 endDate 排好再用。
+        约束（返回全部报告里的最新一期），与其他取值同传时另加上最新一期，按年份 / 日期取时别带它
+        （返回了范围外的报告期时发 UserWarning）。多期结果按 endDate 升序返回。
+        🔴 早于账号可查下界的报告期不返回、不报错，按返回行的 endDate / fiscalYear 核对实际覆盖了
+        哪几期。整段日期在界外报 110003（带 latest 也照样报）；全部年份在界外同样报 110003，但带
+        latest 时只返回最新一期、不报错（返回的是所问年份之外的那期）。起始日或较早的 fiscal_year
+        早于下界时发 UserWarning：SDK 用同一接口补查确认（免费，接口报 110003 才算；带日期的查询通常
+        多一个请求，每个只发一次、不重试也不为它登录，合计约 5 秒），上市较晚或那段时间本来没有
+        报告的不误报。
         """
         return await self._statement(
             "fundamental.balance-sheet",
@@ -1212,8 +1439,14 @@ class AsyncFundamental:
         🔴 period、fiscal_year、日期都不传时返回全部历史报告期，不是最新一期——只要最新一期就传
         period="latest"。fiscal_year 或 start_date/end_date 单传返回该范围内各期，period 单传返回
         所有该类报告（如 "annual" 即历年年报）；年份与日期都给时按日期取。latest 不受年份 / 日期
-        约束（返回全部报告里的最新一期），与其他取值同传时另加上最新一期，按年份 / 日期取时别带它。
-        多期结果不按报告期排序，按 endDate 排好再用。
+        约束（返回全部报告里的最新一期），与其他取值同传时另加上最新一期，按年份 / 日期取时别带它
+        （返回了范围外的报告期时发 UserWarning）。多期结果按 endDate 升序返回。
+        🔴 早于账号可查下界的报告期不返回、不报错，按返回行的 endDate / fiscalYear 核对实际覆盖了
+        哪几期。整段日期在界外报 110003（带 latest 也照样报）；全部年份在界外同样报 110003，但带
+        latest 时只返回最新一期、不报错（返回的是所问年份之外的那期）。起始日或较早的 fiscal_year
+        早于下界时发 UserWarning：SDK 用同一接口补查确认（免费，接口报 110003 才算；带日期的查询通常
+        多一个请求，每个只发一次、不重试也不为它登录，合计约 5 秒），上市较晚或那段时间本来没有
+        报告的不误报。
         """
         return await self._statement(
             "fundamental.cash-flow",
@@ -1245,7 +1478,8 @@ class AsyncFundamental:
         截至 6/30、12/31 的那一季（q2 / q4 服务端报 100005）。
         🔴 period、fiscal_year、日期的规则同累计表：都不传时返回全部历史报告期，只要最新一期就传
         period="latest"；年份或日期单传返回该范围内各期，都给时按日期取；latest 不受年份 / 日期
-        约束，与其他取值同传时另加上最新一期。多期结果不按报告期排序，按 endDate 排好再用。
+        约束，与其他取值同传时另加上最新一期。多期结果按 endDate 升序返回。账号可查下界的规则与
+        补查提示同累计表。
         ⚠️ 返回行的 period 是报告名，不说明是单季值：除一季报外都是该季度单季值——中报、三季报两行
         与累计表同名（「2025年中报」「2025年三季报」），年报行写作「2025年报」（累计表是
         「2025年年报」）。别按 period 标签与累计表合并或对位。
@@ -1280,14 +1514,13 @@ class AsyncFundamental:
         🔴 period、fiscal_year、日期都不传时返回全部历史报告期，只要最新一期就传 period="latest"。
         fiscal_year 或日期单传返回该范围内各期，period 单传返回所有该类报告；年份与日期都给时按日期
         取。latest 单传时不受年份 / 日期约束（返回全部报告里的最新一期），与其他取值同传时不另加
-        最新一期。多期结果不按报告期排序，按 endDate 排好再用。
-        🔴 非 12 月财年的公司，fiscal_year 与返回的 fiscalYear 都按期末（endDate）所在的自然年算，
-        period 标签按公司财年：如 3 月财年的公司，fiscal_year=2026 返回截至 2026-03-31 的「2026年度
-        报告」与 2026 年 4 月起的「2027一季报」「2027半年报告」，fiscal_year=2027 取不到这两期。按
-        公司财年取数改用日期区间，或按 period 标签筛。
-        ⚠️ period 只给 latest 时（带不带年份 / 日期都一样）可能回两行：同一 endDate，一行是报告期
-        累计，另一行 period 为空串、是最近一个季度的单季值（startDate 为该季度首日）。要累计数取
-        period 非空那行；两行先后不固定，别直接取第一行。
+        最新一期——年份整段早于账号可查下界时例外：只返回最新一期、不报错。多期结果按 endDate 升序
+        返回。账号可查下界的规则与补查提示同 A 股 income_statement。
+        🔴 非 12 月财年的公司，fiscal_year 与返回的 fiscalYear 都按公司财年，与 period 标签的年份一致：
+        如 3 月财年的公司，fiscal_year=2027 返回「2027一季报」「2027半年报告」（期末 2026-06-30、
+        2026-09-30），fiscal_year=2026 是 2025 年 4 月到 2026 年 3 月的四期。按 endDate 所在的自然年
+        取数改用日期区间。
+        返回的固定字段没有 A 股的 earliestAnncDate；timeCovered（报告覆盖的月数）多为 null。
         """
         return await self._statement(
             "fundamental.income-statement-hk",
@@ -1319,11 +1552,13 @@ class AsyncFundamental:
         🔴 period、fiscal_year、日期都不传时返回全部历史报告期，只要最新一期就传 period="latest"。
         fiscal_year 或日期单传返回该范围内各期，period 单传返回所有该类报告；年份与日期都给时按日期
         取。latest 单传时不受年份 / 日期约束（返回全部报告里的最新一期），与其他取值同传时不另加
-        最新一期。多期结果不按报告期排序，按 endDate 排好再用。
-        🔴 非 12 月财年的公司，fiscal_year 与返回的 fiscalYear 都按期末（endDate）所在的自然年算，
-        period 标签按公司财年：如 3 月财年的公司，fiscal_year=2026 返回截至 2026-03-31 的「2026年度
-        报告」与 2026 年 4 月起的「2027一季报」「2027半年报告」，fiscal_year=2027 取不到这两期。按
-        公司财年取数改用日期区间，或按 period 标签筛。
+        最新一期——年份整段早于账号可查下界时例外：只返回最新一期、不报错。多期结果按 endDate 升序
+        返回。账号可查下界的规则与补查提示同 A 股 income_statement。
+        🔴 非 12 月财年的公司，fiscal_year 与返回的 fiscalYear 都按公司财年，与 period 标签的年份一致：
+        如 3 月财年的公司，fiscal_year=2027 返回「2027一季报」「2027半年报告」（期末 2026-06-30、
+        2026-09-30），fiscal_year=2026 是 2025 年 4 月到 2026 年 3 月的四期。按 endDate 所在的自然年
+        取数改用日期区间。
+        返回的固定字段没有 A 股的 earliestAnncDate；timeCovered（报告覆盖的月数）多为 null。
         """
         return await self._statement(
             "fundamental.balance-sheet-hk",
@@ -1355,14 +1590,13 @@ class AsyncFundamental:
         🔴 period、fiscal_year、日期都不传时返回全部历史报告期，只要最新一期就传 period="latest"。
         fiscal_year 或日期单传返回该范围内各期，period 单传返回所有该类报告；年份与日期都给时按日期
         取。latest 单传时不受年份 / 日期约束（返回全部报告里的最新一期），与其他取值同传时不另加
-        最新一期。多期结果不按报告期排序，按 endDate 排好再用。
-        🔴 非 12 月财年的公司，fiscal_year 与返回的 fiscalYear 都按期末（endDate）所在的自然年算，
-        period 标签按公司财年：如 3 月财年的公司，fiscal_year=2026 返回截至 2026-03-31 的「2026年度
-        报告」与 2026 年 4 月起的「2027一季报」「2027半年报告」，fiscal_year=2027 取不到这两期。按
-        公司财年取数改用日期区间，或按 period 标签筛。
-        ⚠️ period 只给 latest 时（带不带年份 / 日期都一样）可能回两行：同一 endDate，一行是报告期
-        累计，另一行 period 为空串、是最近一个季度的单季值（startDate 为该季度首日）。要累计数取
-        period 非空那行；两行先后不固定，别直接取第一行。
+        最新一期——年份整段早于账号可查下界时例外：只返回最新一期、不报错。多期结果按 endDate 升序
+        返回。账号可查下界的规则与补查提示同 A 股 income_statement。
+        🔴 非 12 月财年的公司，fiscal_year 与返回的 fiscalYear 都按公司财年，与 period 标签的年份一致：
+        如 3 月财年的公司，fiscal_year=2027 返回「2027一季报」「2027半年报告」（期末 2026-06-30、
+        2026-09-30），fiscal_year=2026 是 2025 年 4 月到 2026 年 3 月的四期。按 endDate 所在的自然年
+        取数改用日期区间。
+        返回的固定字段没有 A 股的 earliestAnncDate；timeCovered（报告覆盖的月数）多为 null。
         """
         return await self._statement(
             "fundamental.cash-flow-hk",
@@ -1391,17 +1625,13 @@ class AsyncFundamental:
         """查询美股利润表（fundamental.income-statement-us）。
 
         period 美股报告期取值 q1/h1/q3/nsd/annual/latest，支持单值或列表。
-        🔴 一次只取一个财年：请求跨多个财年（fiscal_year 给多个、日期区间覆盖同一报告期的两个期末、
-        或年份与日期都不给——含 period="annual" 单传）时，每种报告期与 report_type 的组合只返回
-        其中一年，不一定是最新那年、不报错。多年数据按 fiscal_year 逐年查；结果呈这种形态时发
-        UserWarning（按日期区间查、只能估算区间里是否有两个期末时措辞为「可能」：52 / 53 周财年的
-        两个期末相隔 364～371 天）。财年按公司财年计（如苹果的财年在 9 月底结束）。
-        单个财年内：fiscal_year 或日期单传返回该范围内各期，都给时按日期取；只要最新一期就传
-        period="latest"，它不受年份 / 日期约束，与其他取值同传时不另加最新一期。多期结果不按报告期
-        排序，按 endDate 排好再用。
-        ⚠️ period 只给 latest 时（带不带年份 / 日期都一样）可能回两行：同一 endDate，一行是报告期
-        累计，另一行 period 为空串、是最近一个季度的单季值（startDate 为该季度首日）。要累计数取
-        period 非空那行；两行先后不固定，别直接取第一行。
+        🔴 period、fiscal_year、日期都不传时返回全部历史报告期，只要最新一期就传 period="latest"。
+        fiscal_year 或日期单传返回该范围内各期（跨多个财年时逐年返回），period 单传返回所有该类报告
+        （如 "annual" 即历年年报）；年份与日期都给时按日期取。财年按公司财年计（如苹果的财年在 9 月底
+        结束）。latest 不受年份 / 日期约束，与其他取值同传时不另加最新一期——年份整段早于账号可查下界
+        时例外：只返回最新一期、不报错。多期结果按 endDate 升序返回。账号可查下界的规则与补查提示同
+        A 股 income_statement。
+        返回的固定字段没有 earliestAnncDate；timeCovered 是报告覆盖的月数（如「12个月」），可为 null。
         """
         return await self._statement(
             "fundamental.income-statement-us",
@@ -1430,14 +1660,13 @@ class AsyncFundamental:
         """查询美股资产负债表（fundamental.balance-sheet-us）。
 
         period 美股报告期取值 q1/h1/q3/nsd/annual/latest，支持单值或列表。
-        🔴 一次只取一个财年：请求跨多个财年（fiscal_year 给多个、日期区间覆盖同一报告期的两个期末、
-        或年份与日期都不给——含 period="annual" 单传）时，每种报告期与 report_type 的组合只返回
-        其中一年，不一定是最新那年、不报错。多年数据按 fiscal_year 逐年查；结果呈这种形态时发
-        UserWarning（按日期区间查、只能估算区间里是否有两个期末时措辞为「可能」：52 / 53 周财年的
-        两个期末相隔 364～371 天）。财年按公司财年计（如苹果的财年在 9 月底结束）。
-        单个财年内：fiscal_year 或日期单传返回该范围内各期，都给时按日期取；只要最新一期就传
-        period="latest"，它不受年份 / 日期约束，与其他取值同传时不另加最新一期。多期结果不按报告期
-        排序，按 endDate 排好再用。
+        🔴 period、fiscal_year、日期都不传时返回全部历史报告期，只要最新一期就传 period="latest"。
+        fiscal_year 或日期单传返回该范围内各期（跨多个财年时逐年返回），period 单传返回所有该类报告
+        （如 "annual" 即历年年报）；年份与日期都给时按日期取。财年按公司财年计（如苹果的财年在 9 月底
+        结束）。latest 不受年份 / 日期约束，与其他取值同传时不另加最新一期——年份整段早于账号可查下界
+        时例外：只返回最新一期、不报错。多期结果按 endDate 升序返回。账号可查下界的规则与补查提示同
+        A 股 income_statement。
+        返回的固定字段没有 earliestAnncDate；timeCovered 是报告覆盖的月数（如「12个月」），可为 null。
         """
         return await self._statement(
             "fundamental.balance-sheet-us",
@@ -1466,17 +1695,13 @@ class AsyncFundamental:
         """查询美股现金流量表（fundamental.cash-flow-us）。
 
         period 美股报告期取值 q1/h1/q3/nsd/annual/latest，支持单值或列表。
-        🔴 一次只取一个财年：请求跨多个财年（fiscal_year 给多个、日期区间覆盖同一报告期的两个期末、
-        或年份与日期都不给——含 period="annual" 单传）时，每种报告期与 report_type 的组合只返回
-        其中一年，不一定是最新那年、不报错。多年数据按 fiscal_year 逐年查；结果呈这种形态时发
-        UserWarning（按日期区间查、只能估算区间里是否有两个期末时措辞为「可能」：52 / 53 周财年的
-        两个期末相隔 364～371 天）。财年按公司财年计（如苹果的财年在 9 月底结束）。
-        单个财年内：fiscal_year 或日期单传返回该范围内各期，都给时按日期取；只要最新一期就传
-        period="latest"，它不受年份 / 日期约束，与其他取值同传时不另加最新一期。多期结果不按报告期
-        排序，按 endDate 排好再用。
-        ⚠️ period 只给 latest 时（带不带年份 / 日期都一样）可能回两行：同一 endDate，一行是报告期
-        累计，另一行 period 为空串、是最近一个季度的单季值（startDate 为该季度首日）。要累计数取
-        period 非空那行；两行先后不固定，别直接取第一行。
+        🔴 period、fiscal_year、日期都不传时返回全部历史报告期，只要最新一期就传 period="latest"。
+        fiscal_year 或日期单传返回该范围内各期（跨多个财年时逐年返回），period 单传返回所有该类报告
+        （如 "annual" 即历年年报）；年份与日期都给时按日期取。财年按公司财年计（如苹果的财年在 9 月底
+        结束）。latest 不受年份 / 日期约束，与其他取值同传时不另加最新一期——年份整段早于账号可查下界
+        时例外：只返回最新一期、不报错。多期结果按 endDate 升序返回。账号可查下界的规则与补查提示同
+        A 股 income_statement。
+        返回的固定字段没有 earliestAnncDate；timeCovered 是报告覆盖的月数（如「12个月」），可为 null。
         """
         return await self._statement(
             "fundamental.cash-flow-us",
@@ -1542,6 +1767,11 @@ class AsyncFundamental:
         em=企业倍数。返回字段只有 7 个：tradeDate / value / percentileRank / average /
         median / upper1Std / lower1Std（**没有 securityCode**）。
 
+        🔴 percentileRank / average / median / upper1Std / lower1Std 都**按查询区间**（start_date 到
+        end_date）统计，不是全历史：同一天的 value 不随区间变，这五列会变——区间越短越不是「历史
+        分位」（只查一天时分位恒为 100）。不给 start_date 得到的是近一年内的分位；要 N 年的历史分位，
+        把 start_date 设到 N 年前，并把 limit 设到不小于区间天数。limit 只截返回的行，不改变统计区间。
+
         🔴 **序列按自然日逐日一行（含周末）**，行数超过 limit 时接口**保留最近的行、丢掉
         区间开头**。limit 省略时按接口默认 2000 显式发送；行数撞满 limit 即在 raw 结果上
         标 partial 并发 UserWarning（首行恰好就是 start_date 说明一行没丢，不标）。取长
@@ -1599,8 +1829,12 @@ class AsyncFundamental:
         period 取值 q1/interim/q3/annual/latest，支持单值或列表。
         🔴 period、fiscal_year、日期都不传时返回全部报告期，只要最新一期就传 period="latest"；
         fiscal_year 或日期单传返回该范围内各期，年份与日期都给时按日期取。latest 不受年份 / 日期
-        约束，与其他取值同传时另加上最新一期。多期结果按 reportPeriod 分组、期内按 rank 排，每期
-        行数不固定（早年有的期只有 6～8 名），别按十行切分。
+        约束，与其他取值同传时另加上最新一期（返回了范围外的报告期时发 UserWarning）。多期结果按
+        reportPeriod 分组、期内按 rank 排，每期行数不固定（早年有的期只有 6～8 名），别按十行切分。
+        🔴 按日期区间取时，早于账号可查下界的报告期不返回、不报错：跨过下界从下界那期起返回，整段在
+        界外返回空结果、不报 110003（与三大报表不同；带 latest 时只返回最新一期）。这个接口问不出
+        下界，SDK 不提示截断；空结果先核对起止日期是否落在可查范围内，取长区间时按返回行的
+        reportPeriod 核对首期。
         """
         body = _request_body(
             {
@@ -1613,6 +1847,7 @@ class AsyncFundamental:
             }
         )
         result = await self._client._call("fundamental.top-holders", body=body)
+        _note_top_holder_rows(result, body)
         if raw:
             return result  # type: ignore[no-any-return]
         return _result_to_dataframe(result)

@@ -175,7 +175,7 @@ BROKER_ORGS: list[dict[str, str]] = [
     {"id": "C800035749", "name": "贝伦伯格银行"},
     {"id": "C800103054", "name": "蒙特利尔银行"},
     {"id": "C800100302", "name": "加拿大丰业银行"},
-    {"id": "C800103710", "name": "National Bank of Canada"},
+    {"id": "C800103710", "name": "加拿大国民银行"},
     {"id": "C800041170", "name": "Piper Sandler"},
     {"id": "C800090327", "name": "花旗"},
     {"id": "C800142261", "name": "威廉博莱"},

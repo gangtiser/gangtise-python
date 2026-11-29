@@ -5,13 +5,19 @@ from __future__ import annotations
 
 import re
 import warnings
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from typing import Any
 
 import pandas as pd
 
 from gangtise_openapi._client import AsyncGangtiseClient, GangtiseClient
-from gangtise_openapi._errors import EDE_NO_DATA_HINT, ApiError, ValidationError
+from gangtise_openapi._errors import (
+    EDE_NO_DATA_HINT,
+    PARAMETER_COMPLAINT_CODES,
+    ApiError,
+    ValidationError,
+    missing_trade_date_only,
+)
 from gangtise_openapi._indicator_matrix import (
     check_screener_bindings,
     dropped_from_matrix,
@@ -21,6 +27,7 @@ from gangtise_openapi._indicator_matrix import (
     parse_screener_indicators,
     require_indicator_matrix,
     screener_expression_fields,
+    unwrap_indicator_data,
 )
 from gangtise_openapi.domains._common import (
     FilterValue,
@@ -108,12 +115,14 @@ def _param_groups(spec: dict[str, dict[str, Any]] | None) -> dict[str, dict[str,
 
 
 def _wants_injected_date(
-    key: str, explicit: dict[str, dict[str, Any]], group: dict[str, Any]
+    key: str, explicit: dict[str, dict[str, Any]], group: dict[str, Any], also: bool = False
 ) -> bool:
     """Whether ``key`` still needs the query date injected as ``tradeDate``.
 
     No, if it already carries a date parameter of its own — the caller named the
-    period. And no, if the caller explicitly marked it as taking no ``tradeDate``:
+    period — unless ``also``: the few indicators that need a ``tradeDate`` next to their
+    ``reportDate`` (see :func:`_resend_with_trade_date`); an explicit ``tradeDate`` is
+    never overridden. And no, if the caller explicitly marked it as taking no ``tradeDate``:
 
     * ``{"<code>": {}}`` — an empty mapping: the indicator takes no parameters at
       all (an empty ``parameterList``).
@@ -155,12 +164,12 @@ def _wants_injected_date(
     in a 100003. (A misspelled INDICATOR CODE — the outer key — IS caught: see
     :func:`_assert_param_codes_bound`.)
     """
-    if any(p["paramKey"] in _DATE_PARAM_KEYS for p in group["parameters"]):
+    if any(p["paramKey"] == "tradeDate" for p in group["parameters"]):
         return False
     marker = explicit.get(key)
-    if marker is None:
-        return True
-    return marker != {} and "tradeDate" not in marker
+    if marker is not None and (marker == {} or "tradeDate" in marker):
+        return False
+    return also or not any(p["paramKey"] in _DATE_PARAM_KEYS for p in group["parameters"])
 
 
 def _assert_param_codes_bound(spec: dict[str, dict[str, Any]] | None, codes: Sequence[str]) -> None:
@@ -206,7 +215,7 @@ def _normalize_param_dates(
     suppression marker is left alone — it never reaches the wire (TS v0.44.0 ⑧).
     """
     if not spec:
-        return spec
+        return None if spec is None else {}
     normalized: dict[str, dict[str, Any]] = {}
     for code, params in spec.items():
         if not isinstance(params, dict):
@@ -225,7 +234,10 @@ def _normalize_param_dates(
 
 
 def _with_query_date(
-    spec: dict[str, dict[str, Any]] | None, codes: list[str], date: str
+    spec: dict[str, dict[str, Any]] | None,
+    codes: list[str],
+    date: str,
+    also: Sequence[str] = (),
 ) -> list[dict[str, Any]]:
     """Send ``date`` as each indicator's own ``tradeDate``.
 
@@ -258,13 +270,17 @@ def _with_query_date(
                 "indicatorCode": code,
                 "parameters": [{"paramKey": "tradeDate", "paramValue": date}],
             }
-        elif _wants_injected_date(code, explicit, group):
+        elif _wants_injected_date(code, explicit, group, code in also):
             group["parameters"].append({"paramKey": "tradeDate", "paramValue": date})
     return list(merged.values())
 
 
 def _screener_indicator_list(
-    bindings: dict[str, str], params: dict[str, dict[str, Any]] | None, expression: str, date: str
+    bindings: dict[str, str],
+    params: dict[str, dict[str, Any]] | None,
+    expression: str,
+    date: str,
+    also: Sequence[str] = (),
 ) -> list[dict[str, Any]]:
     """Screener bindings with the query date attached to every variable that takes one.
 
@@ -286,12 +302,68 @@ def _screener_indicator_list(
     indicators = parse_screener_indicators(bindings, params, expression)
     explicit = params or {}
     for item in indicators:
-        if _wants_injected_date(item["field"], explicit, item):
+        if _wants_injected_date(item["field"], explicit, item, item["field"] in also):
             item["parameters"] = [
                 *item["parameters"],
                 {"paramKey": "tradeDate", "paramValue": date},
             ]
     return indicators
+
+
+def _has_trade_date(groups: list[dict[str, Any]], key: str, subject: str) -> bool:
+    return any(
+        p["paramKey"] == "tradeDate"
+        for group in groups
+        if group.get(key) == subject
+        for p in group["parameters"]
+    )
+
+
+def _inner_refusal(result: Any) -> ApiError | None:
+    """A refusal carried by the EDE inner envelope, which the shared client does not peel."""
+    try:
+        unwrap_indicator_data(result)
+    except ApiError as error:
+        return error
+    return None
+
+
+def _resend_with_trade_date(
+    error: ApiError | None,
+    method: str,
+    subjects: list[str],
+    date: str,
+    sent: list[dict[str, Any]],
+    build: Callable[[list[str]], list[dict[str, Any]]],
+    key: str,
+) -> list[dict[str, Any]] | None:
+    """The groups to send once more after a refusal, or None to let it stand.
+
+    A few indicators need a reportDate and a tradeDate both (div_cash_yld, finc_pe …).
+    Given a reportDate, an indicator goes out without the tradeDate ``date`` stands for —
+    what the far more common report-period indicators need — and the server refuses the
+    request, naming those that lack it. Then it goes once more, with ``date`` as their
+    tradeDate: only when that is all the refusal says (``missing_trade_date_only``), and
+    only for indicators the SDK left it off — not an explicit tradeDate, not a
+    ``"tradeDate": None`` / ``{}`` opt-out (TS v0.53.2 ``sendWithTradeDate``). ``subjects``
+    are the codes (screener: the variables) the refusal may name; ``key`` the field each
+    group names them by. The refused request was not run, so this is no replay.
+    """
+    if error is None or error.code not in PARAMETER_COMPLAINT_CODES:
+        return None
+    named = missing_trade_date_only(str(error.args[0]) if error.args else "", subjects)
+    if not named:
+        return None
+    again = build(named)
+    if any(_has_trade_date(sent, key, s) or not _has_trade_date(again, key, s) for s in named):
+        return None
+    warnings.warn(
+        f"indicator.{method}: a reportDate and a tradeDate are both required by "
+        f"{', '.join(named)}; sent again with date ({_validate_date(date, 'date')}) as the "
+        "tradeDate.",
+        stacklevel=3,
+    )
+    return again
 
 
 def _off_nd(calendar_type: str | None) -> bool:
@@ -496,8 +568,9 @@ class Indicator:
         indicator_param={"is_xxx": {"reportDate": "2025-12-31"}}; 哪个指标吃哪个日期不能按
         code 前缀推断, 以 search 的 parameterList 为准。例: finc_roe_avg_avg（平均 ROE N 期
         均值）属报告期类, 要 {"finc_roe_avg_avg": {"periodNum": "4", "reportDate":
-        "2025-12-31"}}。tradeDate 与 reportDate 都必填的（如 div_cash_yld）两个都用
-        indicator_param 显式给——只给 reportDate 时 SDK 不再注入 date, 服务端报 100001。
+        "2025-12-31"}}。tradeDate 与 reportDate 都必填的（div_cash_yld、finc_pe 等, 以 parameterList
+        为准）只给 reportDate 即可: 服务端报缺 tradeDate、且报错只说这一件事时, SDK 把 date 作为
+        被点名指标的 tradeDate 补上重发一次（发 UserWarning）; 要用的交易日不是 date 时两个都显式给。
         indicator_param 里键名以 Date 结尾的值（reportDate / tradeDate / sDate …）与 date
         同样校验: 年在前的三种写法统一成 YYYY-MM-DD, 年在后的本地拒绝。前复权参数名是
         **adjustType**（不是 adjustmentType）。
@@ -541,7 +614,26 @@ class Indicator:
                 "indicatorParamList": _with_query_date(params, indicators, date),
             }
         )
-        result = self._client._call("indicator.cross-section", body=body)
+        refused: ApiError | None = None
+        result: Any = None
+        try:
+            result = self._client._call("indicator.cross-section", body=body)
+        except ApiError as error:
+            refused = error
+        groups = _resend_with_trade_date(
+            refused or _inner_refusal(result),
+            "cross_section",
+            indicators,
+            date,
+            body["indicatorParamList"],
+            lambda also: _with_query_date(params, indicators, date, also),
+            "indicatorCode",
+        )
+        if groups is not None:
+            body = {**body, "indicatorParamList": groups}
+            result = self._client._call("indicator.cross-section", body=body)
+        elif refused is not None:
+            raise refused
         if raw:
             return result  # type: ignore[no-any-return]
         data = _matrix_payload(result)
@@ -636,7 +728,8 @@ class Indicator:
 
         date 作为每个变量的 tradeDate 下发（已带 tradeDate / reportDate 的不覆盖）; 绝大多数
         指标必填 tradeDate, 漏传服务端报 100001, 因此它是必填的。报告期类指标同
-        cross_section, 用 indicator_param 传 reportDate; indicator_param 里 *Date 键的值同样
+        cross_section, 用 indicator_param 传 reportDate; 两个日期都必填的只给 reportDate 即可,
+        同 cross_section 按变量补上 tradeDate 重发一次; indicator_param 里 *Date 键的值同样
         校验并统一成 YYYY-MM-DD。fiscalYear、行业组合指标 scr_indu_* 的 industryLevel 等必填参数
         漏传报 100001 并点名, 同 cross_section。security 传板块 ID 时服务端展开成全部成分股。
 
@@ -655,6 +748,9 @@ class Indicator:
                 "indicator is required and must be a {variable: code} mapping, "
                 'e.g. {"F1": "qte_mkt_cptl"}'
             )
+        # A copy: a resend rebuilds the bindings, and must rebuild the ones first sent even if
+        # the caller's mapping changes meanwhile (another task reusing it while this one waits).
+        indicator = dict(indicator)
         _, securities = _require_scope(list(indicator.values()), security)
         params = _normalize_param_dates(indicator_param)
         bindings = _screener_indicator_list(indicator, params, expression, date)
@@ -665,7 +761,28 @@ class Indicator:
                 "indicatorList": bindings,
             }
         )
-        result = self._client._call("indicator.screener", body=body)
+        refused: ApiError | None = None
+        result: Any = None
+        try:
+            result = self._client._call("indicator.screener", body=body)
+        except ApiError as error:
+            refused = error
+        groups = _resend_with_trade_date(
+            refused or _inner_refusal(result),
+            "screener",
+            list(indicator),
+            date,
+            bindings,
+            lambda also: _screener_indicator_list(indicator, params, expression, date, also),
+            "field",
+        )
+        if groups is not None:
+            bindings = groups
+            result = self._client._call(
+                "indicator.screener", body={**body, "indicatorList": bindings}
+            )
+        elif refused is not None:
+            raise refused
         if raw:
             return result  # type: ignore[no-any-return]
         data = _matrix_payload(result)
@@ -732,8 +849,9 @@ class AsyncIndicator:
         indicator_param={"is_xxx": {"reportDate": "2025-12-31"}}; 哪个指标吃哪个日期不能按
         code 前缀推断, 以 search 的 parameterList 为准。例: finc_roe_avg_avg（平均 ROE N 期
         均值）属报告期类, 要 {"finc_roe_avg_avg": {"periodNum": "4", "reportDate":
-        "2025-12-31"}}。tradeDate 与 reportDate 都必填的（如 div_cash_yld）两个都用
-        indicator_param 显式给——只给 reportDate 时 SDK 不再注入 date, 服务端报 100001。
+        "2025-12-31"}}。tradeDate 与 reportDate 都必填的（div_cash_yld、finc_pe 等, 以 parameterList
+        为准）只给 reportDate 即可: 服务端报缺 tradeDate、且报错只说这一件事时, SDK 把 date 作为
+        被点名指标的 tradeDate 补上重发一次（发 UserWarning）; 要用的交易日不是 date 时两个都显式给。
         indicator_param 里键名以 Date 结尾的值（reportDate / tradeDate / sDate …）与 date
         同样校验: 年在前的三种写法统一成 YYYY-MM-DD, 年在后的本地拒绝。前复权参数名是
         **adjustType**（不是 adjustmentType）。
@@ -777,7 +895,26 @@ class AsyncIndicator:
                 "indicatorParamList": _with_query_date(params, indicators, date),
             }
         )
-        result = await self._client._call("indicator.cross-section", body=body)
+        refused: ApiError | None = None
+        result: Any = None
+        try:
+            result = await self._client._call("indicator.cross-section", body=body)
+        except ApiError as error:
+            refused = error
+        groups = _resend_with_trade_date(
+            refused or _inner_refusal(result),
+            "cross_section",
+            indicators,
+            date,
+            body["indicatorParamList"],
+            lambda also: _with_query_date(params, indicators, date, also),
+            "indicatorCode",
+        )
+        if groups is not None:
+            body = {**body, "indicatorParamList": groups}
+            result = await self._client._call("indicator.cross-section", body=body)
+        elif refused is not None:
+            raise refused
         if raw:
             return result  # type: ignore[no-any-return]
         data = _matrix_payload(result)
@@ -872,7 +1009,8 @@ class AsyncIndicator:
 
         date 作为每个变量的 tradeDate 下发（已带 tradeDate / reportDate 的不覆盖）; 绝大多数
         指标必填 tradeDate, 漏传服务端报 100001, 因此它是必填的。报告期类指标同
-        cross_section, 用 indicator_param 传 reportDate; indicator_param 里 *Date 键的值同样
+        cross_section, 用 indicator_param 传 reportDate; 两个日期都必填的只给 reportDate 即可,
+        同 cross_section 按变量补上 tradeDate 重发一次; indicator_param 里 *Date 键的值同样
         校验并统一成 YYYY-MM-DD。fiscalYear、行业组合指标 scr_indu_* 的 industryLevel 等必填参数
         漏传报 100001 并点名, 同 cross_section。security 传板块 ID 时服务端展开成全部成分股。
 
@@ -891,6 +1029,9 @@ class AsyncIndicator:
                 "indicator is required and must be a {variable: code} mapping, "
                 'e.g. {"F1": "qte_mkt_cptl"}'
             )
+        # A copy: a resend rebuilds the bindings, and must rebuild the ones first sent even if
+        # the caller's mapping changes meanwhile (another task reusing it while this one waits).
+        indicator = dict(indicator)
         _, securities = _require_scope(list(indicator.values()), security)
         params = _normalize_param_dates(indicator_param)
         bindings = _screener_indicator_list(indicator, params, expression, date)
@@ -901,7 +1042,28 @@ class AsyncIndicator:
                 "indicatorList": bindings,
             }
         )
-        result = await self._client._call("indicator.screener", body=body)
+        refused: ApiError | None = None
+        result: Any = None
+        try:
+            result = await self._client._call("indicator.screener", body=body)
+        except ApiError as error:
+            refused = error
+        groups = _resend_with_trade_date(
+            refused or _inner_refusal(result),
+            "screener",
+            list(indicator),
+            date,
+            bindings,
+            lambda also: _screener_indicator_list(indicator, params, expression, date, also),
+            "field",
+        )
+        if groups is not None:
+            bindings = groups
+            result = await self._client._call(
+                "indicator.screener", body={**body, "indicatorList": bindings}
+            )
+        elif refused is not None:
+            raise refused
         if raw:
             return result  # type: ignore[no-any-return]
         data = _matrix_payload(result)

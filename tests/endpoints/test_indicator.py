@@ -208,6 +208,138 @@ def test_cross_section_s_date_still_gets_a_trade_date(tmp_path):
     ]
 
 
+def _refusal(code: str, msg: str) -> httpx.Response:
+    return httpx.Response(200, json={"code": code, "status": False, "msg": msg})
+
+
+_BOTH_MATRIX = {
+    "indicatorList": [_ind("div_cash_yld", "股息率"), _ind("finc_pe", "PE"), _ind("cf_x", "X")],
+    "securityCodeList": ["600519.SH"],
+    "securityNameList": ["贵州茅台"],
+    "values": [[1.2, 23.0, 5.0]],
+}
+
+
+@pytest.mark.parametrize(
+    ("code", "msg"),
+    [
+        (
+            "100001",
+            "div_cash_yld: 必填参数 tradeDate 不能为空; finc_pe: 必填参数 tradeDate 不能为空",
+        ),
+        (
+            "100003",
+            "指标 div_cash_yld 缺少必填参数 tradeDate；指标 finc_pe 缺少必填参数 tradeDate。",  # noqa: RUF001
+        ),
+    ],
+)
+def test_cross_section_resends_with_date_for_indicators_needing_both_dates(tmp_path, code, msg):
+    """Given a reportDate, an indicator goes out without the tradeDate; the few that need
+    both are named by the refusal and sent once more with ``date`` added to them alone."""
+    params = {c: {"reportDate": "2025-12-31"} for c in ("div_cash_yld", "finc_pe", "cf_x")}
+    with respx.mock(base_url="https://api.test", assert_all_called=True) as router:
+        route = router.post(_CROSS).mock(
+            side_effect=[_refusal(code, msg), _ede_response(_BOTH_MATRIX)]
+        )
+        with (
+            GangtiseClient(_config=_cfg(tmp_path)) as client,
+            pytest.warns(UserWarning, match="both required by div_cash_yld, finc_pe"),
+        ):
+            df = Indicator(client).cross_section(
+                date="2026-11-20",
+                indicator=["div_cash_yld", "finc_pe", "cf_x"],
+                security="600519.SH",
+                indicator_param=params,
+            )
+        sent = [json.loads(call.request.read())["indicatorParamList"] for call in route.calls]
+    report = {"paramKey": "reportDate", "paramValue": "2025-12-31"}
+    trade = {"paramKey": "tradeDate", "paramValue": "2026-11-20"}
+    assert len(sent) == 2
+    assert all(group["parameters"] == [report] for group in sent[0])
+    assert sent[1] == [
+        {"indicatorCode": "div_cash_yld", "parameters": [report, trade]},
+        {"indicatorCode": "finc_pe", "parameters": [report, trade]},
+        # Not named by the refusal: still without the tradeDate a report-period one refuses.
+        {"indicatorCode": "cf_x", "parameters": [report]},
+    ]
+    assert df.iloc[0]["股息率"] == 1.2
+
+
+@pytest.mark.parametrize(
+    ("param", "msg"),
+    [
+        # Opted out of the injected date: the refusal stands.
+        (
+            {"reportDate": "2025-12-31", "tradeDate": None},
+            "div_cash_yld: 必填参数 tradeDate 不能为空",
+        ),
+        # Another complaint in the same refusal: a tradeDate would not get it through.
+        (
+            {"reportDate": "2025-12-31"},
+            "div_cash_yld: 必填参数 tradeDate 不能为空; div_cash_yld: 不支持参数 currency",
+        ),
+        # A clause that says more than the missing tradeDate.
+        (
+            {"reportDate": "2025-12-31"},
+            "div_cash_yld: 必填参数 tradeDate 不能为空，且 reportDate 超出范围",  # noqa: RUF001
+        ),
+        # Names an indicator the request did not hold.
+        ({"reportDate": "2025-12-31"}, "finc_ps: 必填参数 tradeDate 不能为空"),
+    ],
+)
+def test_cross_section_does_not_resend_otherwise(tmp_path, param, msg):
+    with respx.mock(base_url="https://api.test", assert_all_called=True) as router:
+        route = router.post(_CROSS).mock(return_value=_refusal("100001", msg))
+        with GangtiseClient(_config=_cfg(tmp_path)) as client, pytest.raises(ApiError) as exc:
+            Indicator(client).cross_section(
+                date="2026-11-20",
+                indicator="div_cash_yld",
+                security="600519.SH",
+                indicator_param={"div_cash_yld": param},
+            )
+    assert route.call_count == 1
+    assert exc.value.code == "100001"
+    assert "tradeDate" in str(exc.value)
+
+
+def test_screener_resends_by_variable(tmp_path):
+    matrix = {
+        "indicatorList": [_ind("finc_pe", "PE", field="F1"), _ind("is_x", "X", field="F2")],
+        "securityCodeList": ["600519.SH"],
+        "securityNameList": ["贵州茅台"],
+        "values": [[23.0, 5.0]],
+    }
+    msg = "F1 (指标代码 finc_pe): 必填参数 tradeDate 不能为空"
+    with respx.mock(base_url="https://api.test", assert_all_called=True) as router:
+        route = router.post(_SCREENER).mock(
+            side_effect=[_refusal("100001", msg), _ede_response(matrix)]
+        )
+        with (
+            GangtiseClient(_config=_cfg(tmp_path)) as client,
+            pytest.warns(UserWarning, match="both required by F1;"),
+        ):
+            Indicator(client).screener(
+                date="2026-11-20",
+                expression="F1 > 0 && F2 > 0",
+                indicator={"F1": "finc_pe", "F2": "is_x"},
+                security="600519.SH",
+                indicator_param={
+                    "F1": {"reportDate": "2025-12-31"},
+                    "F2": {"reportDate": "2025-12-31"},
+                },
+            )
+        second = json.loads(route.calls.last.request.read())["indicatorList"]
+    report = {"paramKey": "reportDate", "paramValue": "2025-12-31"}
+    assert second == [
+        {
+            "field": "F1",
+            "indicatorCode": "finc_pe",
+            "parameters": [report, {"paramKey": "tradeDate", "paramValue": "2026-11-20"}],
+        },
+        {"field": "F2", "indicatorCode": "is_x", "parameters": [report]},
+    ]
+
+
 def test_cross_section_key_by_code(tmp_path):
     # Batch code→value use-case: the request order is [cf_finc_exp, cf_finc_exp_qtr]
     # but the server answers in its own order, and the display names are
@@ -1334,3 +1466,91 @@ def test_year_last_param_date_is_refused_before_any_request(tmp_path, method):
                     date="2026-03-31", security="600519.SH", **kwargs
                 )
     assert not cross.called and not screen.called
+
+
+def test_resend_warning_names_the_date_as_sent(tmp_path):
+    with respx.mock(base_url="https://api.test", assert_all_called=True) as router:
+        router.post(_CROSS).mock(
+            side_effect=[
+                _refusal("100001", "div_cash_yld: 必填参数 tradeDate 不能为空"),
+                _ede_response(_BOTH_MATRIX),
+            ]
+        )
+        with (
+            GangtiseClient(_config=_cfg(tmp_path)) as client,
+            pytest.warns(UserWarning, match=r"date \(2026-11-20\) as the tradeDate"),
+        ):
+            Indicator(client).cross_section(
+                date="2026/11/20",
+                indicator="div_cash_yld",
+                security="600519.SH",
+                indicator_param={"div_cash_yld": {"reportDate": "2025-12-31"}},
+            )
+
+
+def _inner_refusal(code: str, msg: str) -> httpx.Response:
+    """The refusal inside the EDE inner envelope, under a successful outer one."""
+    return httpx.Response(
+        200,
+        json={
+            "code": "000000",
+            "status": True,
+            "data": {"code": code, "status": False, "msg": msg},
+        },
+    )
+
+
+def test_cross_section_resends_on_a_refusal_in_the_inner_envelope(tmp_path):
+    with respx.mock(base_url="https://api.test", assert_all_called=True) as router:
+        route = router.post(_CROSS).mock(
+            side_effect=[
+                _inner_refusal("100001", "div_cash_yld: 必填参数 tradeDate 不能为空"),
+                _ede_response(_BOTH_MATRIX),
+            ]
+        )
+        with (
+            GangtiseClient(_config=_cfg(tmp_path)) as client,
+            pytest.warns(UserWarning, match="both required by div_cash_yld;"),
+        ):
+            Indicator(client).cross_section(
+                date="2026-11-20",
+                indicator="div_cash_yld",
+                security="600519.SH",
+                indicator_param={"div_cash_yld": {"reportDate": "2025-12-31"}},
+            )
+    assert route.call_count == 2
+
+
+def test_a_resend_refused_again_raises_without_the_first_refusal_attached(tmp_path):
+    refusal = _refusal("100001", "div_cash_yld: 必填参数 tradeDate 不能为空")
+    with respx.mock(base_url="https://api.test", assert_all_called=True) as router:
+        router.post(_CROSS).mock(side_effect=[refusal, refusal])
+        with (
+            GangtiseClient(_config=_cfg(tmp_path)) as client,
+            pytest.warns(UserWarning, match="sent again"),
+            pytest.raises(ApiError) as exc,
+        ):
+            Indicator(client).cross_section(
+                date="2026-11-20",
+                indicator="div_cash_yld",
+                security="600519.SH",
+                indicator_param={"div_cash_yld": {"reportDate": "2025-12-31"}},
+            )
+    assert exc.value.__context__ is None
+
+
+def test_an_inner_refusal_that_is_not_resent_is_raised_as_before(tmp_path):
+    with respx.mock(base_url="https://api.test", assert_all_called=True) as router:
+        route = router.post(_CROSS).mock(
+            return_value=_inner_refusal("100003", "is_op_rev: 必填参数 reportDate 不能为空")
+        )
+        with GangtiseClient(_config=_cfg(tmp_path)) as client:
+            with pytest.raises(ApiError) as exc:
+                Indicator(client).cross_section(
+                    date="2026-11-20", indicator="is_op_rev", security="600519.SH"
+                )
+            raw = Indicator(client).cross_section(
+                date="2026-11-20", indicator="is_op_rev", security="600519.SH", raw=True
+            )
+    assert exc.value.code == "100003" and route.call_count == 2
+    assert raw["code"] == "100003"

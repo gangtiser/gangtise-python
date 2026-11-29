@@ -13,6 +13,9 @@
 
 最近 5 个版本（完整记录见 [`CHANGELOG.md`](https://github.com/gangtiser/gangtise-python/blob/main/CHANGELOG.md)）：
 
+### 0.5.11 - 未发布
+- **修复**：默认客户端与异步客户端的连接在进程退出、事件循环关闭时都会关好；此前在 `python -X dev` 下会看到 unclosed socket / transport 警告。
+
 ### 0.5.10 - 2026-11-29
 - 与 CLI **v0.54.0** 对齐，无新增接口。
 - ⚠️ **服务端口径变化**（SDK 发出的请求不变，旧版本同样受影响）：美股三张表跨多个财年时逐年返回（0.5.8 起的「一次只取一个财年」告警已去掉）；`period="latest"` 单传只回一行；**港股非 12 月财年公司的 `fiscal_year` 与返回的 `fiscalYear` 按公司财年**（与 `period` 标签一致），照 0.5.8 说明用 `fiscal_year=N-1` 取 N 年季报的脚本要改；多期结果按 `endDate` 升序返回。
@@ -39,15 +42,6 @@
 - 与 CLI **v0.52.1** 对齐，无新增接口。
 - **修复**：`file` / `output` 的配置目录检查按磁盘自身的大小写规则判断，区分大小写的磁盘上不再误拒只差大小写的路径；配置目录尚未创建时，经另一种写法（如 macOS 的 `/System/Volumes/Data/…`）到达同一目录的路径同样拒收。
 - 文档：三大报表与十大股东按年份或日期取，要同时给 `latest` 以外的 `period`，只给一边（包括 `period="latest"`）都返回最新一期；`insight.report_image_list` 的 `start_time` / `end_time` 目前不起筛选作用。
-
-### 0.5.6 - 2026-11-14
-- 与 CLI **v0.52.0** 对齐，新增 3 个接口，共 **164 个**。
-- **新增**：`insight.overseas_opinion_list`（海外观点，0.1 积分/条，最多取前 10000 条）/ `overseas_opinion_detail`（全文与译文，10 积分/条，超时不自动重发）；`reference.overseas_account_search`（海外观点账号 ID，免费）。
-- 免费查询（三大报表、主营业务、十大股东、`reference` 搜索、EDB / 指标 / 研报图表搜索、股票池成分与云盘目录）成功响应却没有数据体时抛 `ApiError`，不再当作空结果返回。
-- `fund.etf_pcf_components` 补码：排除同名的另一只证券要有日 K 覆盖到相应那天的证据，排除不了的行留 null（0.5.5 可能填成另一市场那只）。
-- 发请求前本地检查：下载的 `output` 不能是目录；`tool.file_parse` 要求文件带 `%PDF-` 文件头；`file` / `output` 不能指向 SDK 的配置目录（存 token）。
-- `fundamental.main_business` 的 `period` 此前不起作用（请求字段写错，服务端忽略），现在按所选报告期筛选。
-- 文档：帕米尔纪要的 `categoryList` / `marketList` 只在按类别 / 市场筛选时完整；三大报表的 `fiscal_year` 与 `period` 要一起传；A 股报表 `period` 取 `annual` 等值、年份放 `fiscal_year`（此前写的 `"2025annual"` 服务端拒收）。
 
 ## 安装
 

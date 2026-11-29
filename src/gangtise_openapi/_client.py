@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import copy
 import itertools
 import math
 import threading
 import time
 import warnings
+from collections.abc import AsyncGenerator
 from dataclasses import asdict, dataclass
 from inspect import signature
 from pathlib import Path
@@ -856,6 +858,40 @@ class GangtiseClient:
                 token = recovered
 
 
+# The closers of open async HTTP clients, until their loop shuts down: the loop tracks
+# its async generators only weakly.
+_LOOP_CLOSERS: set[AsyncGenerator[None, None]] = set()
+
+
+def _close_with_loop(
+    loop: asyncio.AbstractEventLoop, http: httpx.AsyncClient
+) -> AsyncGenerator[None, None]:
+    """Close ``http`` before ``loop`` closes. Its connections belong to that loop: once
+    ``asyncio.run()`` returns they can no longer be closed, and the interpreter's exit, or
+    the next loop dropping them, leaves them unclosed. A loop finalizes its async generators
+    (``shutdown_asyncgens``) while it still runs, before closing; one parked here closes
+    the client then. Returned so that an explicit ``aclose`` can take it away early."""
+
+    async def closer() -> AsyncGenerator[None, None]:
+        try:
+            yield
+        finally:
+            _LOOP_CLOSERS.discard(agen)
+            with contextlib.suppress(Exception):
+                await http.aclose()
+
+    agen = closer()
+    _LOOP_CLOSERS.add(agen)
+
+    async def park() -> None:
+        # An aclose that came first has closed it unstarted.
+        with contextlib.suppress(StopAsyncIteration):
+            await agen.__anext__()
+
+    loop.create_task(park())
+    return agen
+
+
 class AsyncGangtiseClient:
     """Async counterpart to GangtiseClient."""
 
@@ -891,6 +927,7 @@ class AsyncGangtiseClient:
         configure_logging(cfg.verbose)
         self._http: httpx.AsyncClient | None = None
         self._http_loop: asyncio.AbstractEventLoop | None = None
+        self._http_closer: AsyncGenerator[None, None] | None = None
         self._memo_cache: TokenCache | None = None
         self._login_token: str | None = None
         # Logins this client has minted a token in; a request records it (_AuthRecovery).
@@ -918,11 +955,16 @@ class AsyncGangtiseClient:
         await self.aclose()
 
     async def aclose(self) -> None:
+        closer, self._http_closer = self._http_closer, None
         if self._http is not None:
             http = self._http
             self._http = None
             self._http_loop = None
             await http.aclose()
+        if closer is not None:
+            # Closed already: this only takes the loop's hold on it away.
+            _LOOP_CLOSERS.discard(closer)
+            await closer.aclose()
 
     def _http_client(self) -> httpx.AsyncClient:
         loop = _running_asyncio_loop()
@@ -940,6 +982,7 @@ class AsyncGangtiseClient:
         if self._http is None:
             self._http = build_async_client(self._config)
             self._http_loop = loop
+            self._http_closer = _close_with_loop(loop, self._http) if loop is not None else None
         return self._http
 
     def _fingerprint(self) -> str | None:

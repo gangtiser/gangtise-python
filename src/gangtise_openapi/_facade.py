@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import atexit
 import contextlib
 import threading
 from typing import TYPE_CHECKING, Any, ClassVar
@@ -145,6 +146,15 @@ class _Facade:
         with self._lock:
             self._close_client()
 
+    def _close_at_exit(self) -> None:
+        """Close the default sync client when the interpreter exits, so its pooled
+        connections are not left to the garbage collector (a ResourceWarning under
+        ``-X dev``). Async clients close with their event loop (``_client``)."""
+        client = self._client
+        if client is not None:
+            with contextlib.suppress(Exception):
+                client.close()
+
     def _close_client(self) -> None:
         if self._client is not None:
             self._client.close()
@@ -286,11 +296,14 @@ class _AsyncFacade:
             raise AttributeError(name)
         if name not in self._DOMAIN_FACTORIES:
             raise AttributeError(f"unknown async domain: {name!r}")
+        # Every access, not only the first: a later asyncio.run() must not be handed a
+        # cached wrapper whose client belongs to an earlier, closed loop.
+        client = self._ensure_client()
         if name not in self._domains:
             module_path, class_name = self._DOMAIN_FACTORIES[name].split(":")
             module = __import__(module_path, fromlist=[class_name])
             cls = getattr(module, class_name)
-            self._domains[name] = cls(self._ensure_client())
+            self._domains[name] = cls(client)
         return self._domains[name]
 
     def __dir__(self) -> list[str]:
@@ -298,3 +311,4 @@ class _AsyncFacade:
 
 
 gangtise = _Facade()
+atexit.register(gangtise._close_at_exit)

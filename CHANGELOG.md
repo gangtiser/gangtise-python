@@ -5,6 +5,15 @@
 格式参照 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.5.11] - Unreleased
+
+### 修复
+
+- 默认客户端与自己创建的异步客户端的连接不再在进程退出时留着不关：`gangtise` 的同步客户端在进程退出时关闭；异步
+  客户端（`gangtise.async_` 与 `AsyncGangtiseClient`）在它所在的事件循环关闭前关闭，同一进程里多次 `asyncio.run()`
+  也是每个循环各自关好。此前在 `python -X dev` 或打开 `ResourceWarning` 时会看到 unclosed socket / transport 警告。
+  第二次 `asyncio.run()` 起，`gangtise.async_.<领域>` 也不再沿用前一个事件循环的客户端。
+
 ## [0.5.10] - 2026-11-29
 
 与 `gangtise-openapi-cli` **v0.54.0** 对齐（含 v0.53.1 / v0.53.2），无新增接口。
